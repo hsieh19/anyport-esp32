@@ -16,8 +16,7 @@ static const char EMERGENCY_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html><html><
 // 1. 应急配网页与系统状态
 // -----------------------
 static void handleHttpRoot() {
-  g_httpServer.sendHeader("Cache-Control", "no-cache");
-  g_httpServer.send_P(200, "text/html; charset=utf-8", EMERGENCY_HTML);
+  apiSendP(200, "text/html; charset=utf-8", EMERGENCY_HTML);
 }
 
 // 获取当前活跃 WiFi 信号强度 (STA 模式读路由器 RSSI；AP 模式读当前接入客户端 RSSI)
@@ -102,8 +101,7 @@ static void handleBasicStatus() {
 static void handleSetMode() {
   if (!apiRequireJson()) return;
   StaticJsonDocument<64> doc;
-  if (deserializeJson(doc, g_httpServer.arg("plain")) ||
-      !doc["mode"].is<int>()) {
+  if (deserializeJson(doc, apiBody()) || !doc["mode"].is<int>()) {
     apiError(400, "mode_required");
     return;
   }
@@ -305,7 +303,7 @@ static bool apiParseAndCommitConfig(JsonObject root, String &err) {
     if (!apiNum(o, "mode", 0, 1, br.bridgeMode, err)) return false;
     if (!apiNum(o, "slaveId", 1, 247, br.slaveId, err)) return false;
     if (!apiNum(o, "netInterface", 0, 2, br.netInterface, err)) return false;
-    if (!apiNum(o, "tcpPort", 1, 65535, br.tcpPort, err)) return false;
+    if (!apiListenPort(o, "tcpPort", br.tcpPort, err)) return false;
     if (!apiStr(o, "targetIp", 15, br.targetIp, err)) return false;
     if (!apiNum(o, "targetPort", 1, 65535, br.targetPort, err)) return false;
     if (!apiNum(o, "baud", 1200, 921600, br.baud, err)) return false;
@@ -317,7 +315,7 @@ static bool apiParseAndCommitConfig(JsonObject root, String &err) {
   if (root.containsKey("ethWifi")) {
     JsonObject o = root["ethWifi"];
     if (!apiNum(o, "direction", 0, 1, ew.direction, err)) return false;
-    if (!apiNum(o, "listenPort", 1, 65535, ew.listenPort, err)) return false;
+    if (!apiListenPort(o, "listenPort", ew.listenPort, err)) return false;
     if (!apiStr(o, "targetIp", 15, ew.targetIp, err)) return false;
     if (!apiNum(o, "targetPort", 1, 65535, ew.targetPort, err)) return false;
     if (!apiNum(o, "protocol", 0, 1, ew.protocol, err)) return false;
@@ -332,7 +330,7 @@ static bool apiParseAndCommitConfig(JsonObject root, String &err) {
     if (!apiNum(o, "dataBits", 7, 8, dm.masterData, err)) return false;
     if (!apiNum(o, "parity", 0, 2, dm.masterParity, err)) return false;
     if (!apiNum(o, "stopBits", 1, 2, dm.masterStop, err)) return false;
-    if (!apiNum(o, "wifiPort", 1, 65535, dm.wifiPort, err)) return false;
+    if (!apiListenPort(o, "wifiPort", dm.wifiPort, err)) return false;
     if (!apiNum(o, "masterTimeout", 100, 3000, dm.masterTimeout, err))
       return false;
     if (!apiNum(o, "heartbeatInterval", 5, 86400, dm.heartbeatInterval, err))
@@ -351,7 +349,7 @@ static void handleApiConfigPost() {
   if (!apiRequireJson()) return;
 
   DynamicJsonDocument doc(3072);
-  DeserializationError e = deserializeJson(doc, g_httpServer.arg("plain"));
+  DeserializationError e = deserializeJson(doc, apiBody());
   if (e || !doc.is<JsonObject>()) {
     apiError(400, "invalid_json");
     return;
@@ -367,51 +365,48 @@ static void handleApiConfigPost() {
 }
 
 // -----------------------
-// 3. OTA 固件维护路由
+// 3. OTA 固件维护路由 (流式上传 + 分区回滚)
 // -----------------------
-static void handleOtaCheck() {
-  int result = checkOtaUpdate();
-  if (result == -3) {
-    apiError(400, "请先配置并保存有效的 OTA 更新服务地址");
-    return;
-  }
-  if (result == -2) {
-    apiError(503, "网关当前未连接网络，无法访问 OTA 服务");
-    return;
-  }
-  if (result < 0) {
-    apiError(502, "无法连接 OTA 服务器或响应无效，请检查服务地址");
-    return;
-  }
+static bool s_otaUploadOk = false;
+static String s_otaUploadErr;
 
-  DynamicJsonDocument doc(512);
-  doc["found"] = (result == 1);
-  const String &remoteVer = otaGetRemoteVersion();
-  doc["version"] = remoteVer != "" ? remoteVer : FIRMWARE_VERSION;
-  doc["changelog"] = otaGetChangelog();
-  String out;
-  serializeJson(doc, out);
-  apiSendJson(200, out);
+static void handleOtaUploadChunk(ApiUploadPhase phase, const uint8_t *data,
+                                 size_t len) {
+  if (phase == ApiUploadPhase::START) {
+    s_otaUploadOk = false;
+    s_otaUploadErr = "";
+    s_otaUploadOk = otaUploadBegin(0, apiQueryArg("md5"), s_otaUploadErr);
+  } else if (phase == ApiUploadPhase::WRITE) {
+    if (s_otaUploadOk && !otaUploadWrite(data, len, s_otaUploadErr)) {
+      s_otaUploadOk = false;
+    }
+  } else if (phase == ApiUploadPhase::END) {
+    if (s_otaUploadOk && !otaUploadFinish(s_otaUploadErr)) {
+      s_otaUploadOk = false;
+    }
+  } else if (phase == ApiUploadPhase::ABORT) {
+    otaUploadAbort();
+    s_otaUploadOk = false;
+    if (s_otaUploadErr.length() == 0) s_otaUploadErr = "upload_aborted";
+  }
 }
 
-static void handleOtaUpdate() {
-  if (!apiRequireJson()) return;
-  if (validateFirmwareExistence()) {
+static void handleOtaUploadDone() {
+  if (s_otaUploadOk) {
     apiOk(true);
-    delay(500);
-    executeFirmwareUpdate();
-  } else {
-    apiError(404, "firmware_not_found");
+    g_needRestart = true;
+    return;
   }
+  int code = (s_otaUploadErr == "ota_busy") ? 409 : 400;
+  apiError(code, s_otaUploadErr.length() ? s_otaUploadErr : "upload_failed");
 }
 
 static void handleOtaStatus() {
   String backupVer;
   bool canRollback = false;
   getBackupPartitionInfo(backupVer, canRollback);
-  StaticJsonDocument<256> doc;
-  doc["found"] = otaIsUpdateFound();
-  doc["version"] = otaGetRemoteVersion();
+  StaticJsonDocument<192> doc;
+  doc["upload"] = true;
   doc["canRollback"] = canRollback;
   doc["backupVersion"] = backupVer;
   String out;
@@ -437,7 +432,7 @@ static void handleApiGatewayConfig() {
   if (!apiRequireJson()) return;
 
   DynamicJsonDocument doc(512);
-  DeserializationError err = deserializeJson(doc, g_httpServer.arg("plain"));
+  DeserializationError err = deserializeJson(doc, apiBody());
   if (err || !doc.is<JsonObject>()) {
     apiError(400, "invalid_json");
     return;
@@ -461,7 +456,7 @@ static void handleApiGatewayConfig() {
       !apiNum(o, "dataBits", 7, 8, dm.masterData, valErr) ||
       !apiNum(o, "parity", 0, 2, dm.masterParity, valErr) ||
       !apiNum(o, "stopBits", 1, 2, dm.masterStop, valErr) ||
-      !apiNum(o, "wifiPort", 1, 65535, dm.wifiPort, valErr) ||
+      !apiListenPort(o, "wifiPort", dm.wifiPort, valErr) ||
       !apiNum(o, "masterTimeout", 100, 3000, dm.masterTimeout, valErr) ||
       !apiNum(o, "timeout", 100, 3000, dm.masterTimeout, valErr) ||
       !apiNum(o, "heartbeatInterval", 5, 86400, dm.heartbeatInterval, valErr)) {
@@ -502,16 +497,16 @@ static void handleApiGatewayConfig() {
 // -----------------------
 // 4. 路由挂载入口
 // -----------------------
-void registerSystemRoutes(WebServer &server) {
-  server.on("/", HTTP_GET, handleHttpRoot);
-  server.on("/api/sys/status", HTTP_GET, handleSystemStatus);
-  server.on("/api/status", HTTP_GET, handleBasicStatus);
-  server.on("/api/mode", HTTP_POST, handleSetMode);
-  server.on("/api/config", HTTP_GET, handleApiConfigGet);
-  server.on("/api/config", HTTP_POST, handleApiConfigPost);
-  server.on("/api/gateway/config", HTTP_POST, handleApiGatewayConfig);
-  server.on("/api/ota/check", HTTP_GET, handleOtaCheck);
-  server.on("/api/ota/do", HTTP_POST, handleOtaUpdate);
-  server.on("/api/ota/status", HTTP_GET, handleOtaStatus);
-  server.on("/api/ota/rollback", HTTP_POST, handleOtaRollback);
+void registerSystemRoutes() {
+  apiRegisterRoute("/", HTTP_GET, handleHttpRoot);
+  apiRegisterRoute("/api/sys/status", HTTP_GET, handleSystemStatus);
+  apiRegisterRoute("/api/status", HTTP_GET, handleBasicStatus);
+  apiRegisterRoute("/api/mode", HTTP_POST, handleSetMode);
+  apiRegisterRoute("/api/config", HTTP_GET, handleApiConfigGet);
+  apiRegisterRoute("/api/config", HTTP_POST, handleApiConfigPost);
+  apiRegisterRoute("/api/gateway/config", HTTP_POST, handleApiGatewayConfig);
+  apiRegisterUploadRoute("/api/ota/upload", handleOtaUploadDone,
+                         handleOtaUploadChunk);
+  apiRegisterRoute("/api/ota/status", HTTP_GET, handleOtaStatus);
+  apiRegisterRoute("/api/ota/rollback", HTTP_POST, handleOtaRollback);
 }

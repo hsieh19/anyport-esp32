@@ -10,8 +10,7 @@ static const size_t SIM_REGISTERS_JSON_CAPACITY =
     JSON_ARRAY_SIZE(MAX_SIM_VARIABLES) +
     MAX_SIM_VARIABLES * (JSON_OBJECT_SIZE(11) + 32) + 1024;
 
-static void handleGetRegisters(WebServer &server) {
-  (void)server;
+static void handleGetRegisters() {
   DynamicJsonDocument doc(SIM_REGISTERS_JSON_CAPACITY);
   JsonArray arr = doc.to<JsonArray>();
   simSyncValuesFromPool();
@@ -44,15 +43,15 @@ static void handleGetRegisters(WebServer &server) {
   apiSendJson(200, out);
 }
 
-static void handleUpdateRegisters(WebServer &server) {
+static void handleUpdateRegisters() {
   if (!apiRequireJson()) return;
-  if (!server.hasArg("plain")) {
+  if (!apiHasBody()) {
     apiError(400, "missing_body");
     return;
   }
 
   DynamicJsonDocument doc(SIM_REGISTERS_JSON_CAPACITY);
-  DeserializationError err = deserializeJson(doc, server.arg("plain"));
+  DeserializationError err = deserializeJson(doc, apiBody());
   if (err == DeserializationError::NoMemory || doc.overflowed()) {
     apiError(500, "json_buffer_overflow");
     return;
@@ -92,8 +91,7 @@ static void handleUpdateRegisters(WebServer &server) {
   apiOk(false);
 }
 
-static void handleGetSimConfig(WebServer &server) {
-  (void)server;
+static void handleGetSimConfig() {
   const SimulatorGlobalConfig &cfg = simGetConfig();
   StaticJsonDocument<384> doc;
   doc["rtuEnabled"] = cfg.rtuEnabled;
@@ -112,15 +110,20 @@ static void handleGetSimConfig(WebServer &server) {
   apiSendJson(200, out);
 }
 
-static void handleUpdateSimConfig(WebServer &server) {
+static void handleUpdateSimConfig() {
   if (!apiRequireJson()) return;
-  if (!server.hasArg("plain")) {
+  if (!apiHasBody()) {
     apiError(400, "missing_body");
     return;
   }
   StaticJsonDocument<384> doc;
-  if (deserializeJson(doc, server.arg("plain")) || !doc.is<JsonObject>()) {
+  if (deserializeJson(doc, apiBody()) || !doc.is<JsonObject>()) {
     apiError(400, "invalid_json");
+    return;
+  }
+
+  if ((doc["tcpPort"] | 502) == 80) {
+    apiError(400, "tcpPort_reserved_port_80");
     return;
   }
 
@@ -140,11 +143,9 @@ static void handleUpdateSimConfig(WebServer &server) {
   apiOk(false);
 }
 
-static void handleGetMonitorLogs(WebServer &server) {
+static void handleGetMonitorLogs() {
   static const char *hexChars = "0123456789ABCDEF";
-  server.sendHeader("Cache-Control", "no-cache");
-  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
-  server.send(200, "application/json", "");
+  apiChunkBegin(200, "application/json");
 
   const BusQualityStats &st = busMonitorGetStats();
   const BusMonitorConfig &cfg = busMonitorGetConfig();
@@ -187,23 +188,23 @@ static void handleGetMonitorLogs(WebServer &server) {
     }
     chunk += "\"}";
     if (chunk.length() >= 1200) {
-      server.sendContent(chunk);
+      apiChunkSend(chunk);
       chunk = "";
     }
   }
   chunk += "]}";
-  server.sendContent(chunk);
-  server.sendContent("");
+  apiChunkSend(chunk);
+  apiChunkEnd();
 }
 
-static void handleUpdateMonitorConfig(WebServer &server) {
+static void handleUpdateMonitorConfig() {
   if (!apiRequireJson()) return;
-  if (!server.hasArg("plain")) {
+  if (!apiHasBody()) {
     apiError(400, "missing_body");
     return;
   }
   StaticJsonDocument<256> doc;
-  if (deserializeJson(doc, server.arg("plain")) || !doc.is<JsonObject>()) {
+  if (deserializeJson(doc, apiBody()) || !doc.is<JsonObject>()) {
     apiError(400, "invalid_json");
     return;
   }
@@ -224,22 +225,18 @@ static void handleUpdateMonitorConfig(WebServer &server) {
   apiOk(false);
 }
 
-void registerSimulatorRoutes(WebServer &server) {
-  server.on("/api/registers", HTTP_GET,
-            [&server]() { handleGetRegisters(server); });
-  server.on("/api/registers", HTTP_POST,
-            [&server]() { handleUpdateRegisters(server); });
-  server.on("/api/simConfig", HTTP_GET,
-            [&server]() { handleGetSimConfig(server); });
-  server.on("/api/simConfig", HTTP_POST,
-            [&server]() { handleUpdateSimConfig(server); });
-  server.on("/api/monitor", HTTP_GET,
-            [&server]() { handleGetMonitorLogs(server); });
-  server.on("/api/monitor/config", HTTP_POST,
-            [&server]() { handleUpdateMonitorConfig(server); });
-  server.on("/api/monitor/clear", HTTP_POST, []() {
-    if (!apiRequireJson()) return;
-    busMonitorClear();
-    apiOk(false);
-  });
+static void handleClearMonitorLogs() {
+  if (!apiRequireJson()) return;
+  busMonitorClear();
+  apiOk(false);
+}
+
+void registerSimulatorRoutes() {
+  apiRegisterRoute("/api/registers", HTTP_GET, handleGetRegisters);
+  apiRegisterRoute("/api/registers", HTTP_POST, handleUpdateRegisters);
+  apiRegisterRoute("/api/simConfig", HTTP_GET, handleGetSimConfig);
+  apiRegisterRoute("/api/simConfig", HTTP_POST, handleUpdateSimConfig);
+  apiRegisterRoute("/api/monitor", HTTP_GET, handleGetMonitorLogs);
+  apiRegisterRoute("/api/monitor/config", HTTP_POST, handleUpdateMonitorConfig);
+  apiRegisterRoute("/api/monitor/clear", HTTP_POST, handleClearMonitorLogs);
 }

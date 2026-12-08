@@ -15,10 +15,14 @@
 // 注意: GPIO12/13 复用 C3 SPI Flash 引脚，编译时必须使用 FlashMode=dio
 static const int PIN_W5500_SCK = 12;
 static const int PIN_W5500_MISO = 10;
-static const int PIN_W5500_MOSI = 13;
+static const int PIN_W5500_MOSI = 20;
 static const int PIN_W5500_CS = 1;
 static const int PIN_W5500_RST = 7;
 static const int PIN_W5500_INT = 0;
+
+// 预留 I2C 接口 (CN1, XH-4A)
+static const int PIN_I2C_SCL = 13;
+static const int PIN_I2C_SDA = 21;
 
 // RS485 通道引脚: 通道 0 = 485-1 (J1, 主站侧), 通道 1 = 485-2 (J3, 从站侧)
 static const int PIN_RS485_1_RX = 2;
@@ -32,7 +36,7 @@ static const int PIN_BOOT_KEY = 9;
 // -----------------------
 // 2. 系统常量定义
 // -----------------------
-#define FIRMWARE_VERSION "2.3"
+#define FIRMWARE_VERSION "2.4"
 
 static constexpr const char *WIFI_AP_SSID = "anyport";
 static constexpr const char *WIFI_AP_PASSWORD = "12345678";

@@ -1,4 +1,4 @@
-# AnyPort 设备 HTTP API (v2.3)
+# AnyPort 设备 HTTP API (v2.4)
 
 设备端遵循前后端分离架构，只提供 RESTful JSON API（及 `GET /` 极简应急配网页），完整管理控制台已集成至 AnyPort 前端主项目的「🎛️ 网关控制台」。固件版本见 `GET /api/sys/status`。
 
@@ -7,6 +7,7 @@
 | 项 | 说明 |
 | :-- | :-- |
 | 基址 | `http://<设备IP>/` |
+| 访问通道 | 同一套 API 同时通过 **WiFi** 与 **W5500 有线网口** 的 `80` 端口提供（有线需先配置以太网静态 IP；有线请求体上限 4KB）。业务监听端口（Mode 1/3/5/6）不可设为 `80` |
 | 跨域与穿透 | 所有响应带 `Access-Control-Allow-Origin: *`；`OPTIONS` 预检返回 204 并带 `Access-Control-Allow-Private-Network: true`；公网 HTTPS 访问时可通过本地 `anyport-bridge` (`http://127.0.0.1:8081/proxy?url=...`) 代理穿透 |
 | POST 请求 | **必须** `Content-Type: application/json`（包括无请求体的 POST），否则返回 `415` |
 | 错误格式 | `{"ok":false,"error":"<code>"}`，HTTP 状态码 400/404/415/500/502/503 |
@@ -67,12 +68,15 @@
 ### 远程固件更新 (OTA)
 | 方法 | 路径 | 说明 |
 | :-- | :-- | :-- |
-| GET | `/api/ota/check` | 检查更新，返回 `found` `version` `changelog`（未配置有效地址返回 400，未联网返回 503，服务器不可达或响应无效返回 502） |
-| GET | `/api/ota/status` | 最近一次检查结果与回滚分区状态：`found` `version` `canRollback` `backupVersion` |
-| POST | `/api/ota/do` | 校验预签名固件链接并开始升级 |
+| GET | `/api/ota/status` | 备用分区回滚状态：`upload` `canRollback` `backupVersion` |
+| POST | `/api/ota/upload` | 流式接收 `multipart/form-data` 固件上传（可选 `?md5=32位十六进制`），校验 `0xE9` / `ESP_APP_DESC_MAGIC_WORD` 与 MD5，写入备用分区并重启（上传期间阻塞主循环，并发返回 409） |
 | POST | `/api/ota/rollback` | 一键回滚至备用 OTA 分区并重启 |
 
 ## 变更记录
+- **v2.4**：
+  - 新增 W5500 有线网口 `80` 端口管理 API（与 WiFi 共用同一套路由表与响应）。
+  - OTA 改为控制台代理流式上传：`POST /api/ota/upload`（支持 `?md5=`），移除 `/api/ota/check` 与 `/api/ota/do`，`/api/ota/status` 新增 `upload` 字段。
+  - 业务监听端口（Mode 1/3/5/6）校验禁止占用 `80` 端口。
 - **v2.3**：
   - **系统遥测支持 MQTT 网关在线状态感知**：在 `/api/sys/status` 遥测接口中新增 `mqttConnected` 布尔字段。当网关处于 Mode 0（MQTT 网关模式）时，实时暴露与云端/本地 MQTT Broker 的长连接保活状态，便于控制台面板无延迟精准感知通信链路健康度。
 - **v2.2**：

@@ -1,6 +1,6 @@
-# AnyPort ESP32 Gateway Firmware (v2.3)
+# AnyPort ESP32 Gateway Firmware (v2.4)
 
-AnyPort 智能工业网关系统固件 v2.3，基于 **ESP32-C3 (`Dual485-Controller-V1`)** 硬件平台构建。本仓库提供工业级多模协议转换、被动总线质量诊断、双主站防碰撞仲裁中继、RESTful JSON API 及高可用双分区远程更新 (OTA) 固件系统。
+AnyPort 智能工业网关系统固件 v2.4，基于 **ESP32-C3 (`Dual485-Controller-V1`)** 硬件平台构建。本仓库提供工业级多模协议转换、被动总线质量诊断、双主站防碰撞仲裁中继、RESTful JSON API 及高可用双分区远程更新 (OTA) 固件系统。
 
 ---
 
@@ -17,8 +17,8 @@ AnyPort 智能工业网关系统固件 v2.3，基于 **ESP32-C3 (`Dual485-Contro
 ### 2. 基础设施与硬件驱动层 (`src/infra/`)
 - **`ConfigStore.h / .cpp`**: NVS (`Preferences`) 持久化配置中心，统一收口系统配置、全局双路 RS485 参数池、工作模式、模拟器寄存器与 OTA 版本快照的读写。
 - **`Rs485Driver.h / .cpp`**: 双路 RS485 (`485-1` / `485-2`) 硬件串口驱动与通道抽象。
-- **`NetworkManager.h / .cpp`**: 负责 WiFi (STA/AP 自动回退) 与 W5500 硬以太网多轮 PHY 自适应建链。
-- **`OtaService.h / .cpp`**: 远程固件版本检查、URL 预检升级与 ESP32 原生 A/B 双分区安全回滚服务。
+- **`NetworkManager.h / .cpp`**: 负责 WiFi (STA/AP 自动回退) 与 W5500 硬以太网异步 PHY 自适应建链，支持 W5500 热插拔；有线口同样提供 `80` 端口管理 API（与 WiFi 共用路由）。
+- **`OtaService.h / .cpp`**: 流式 OTA 接收写入（`0xE9` + `ESP_APP_DESC_MAGIC_WORD` + MD5 校验，成功后记录版本快照）与 ESP32 原生 A/B 双分区安全回滚服务；检查更新与固件下载由控制台代理完成。
 
 ### 3. 应用业务层 (`src/modes/`)
 所有工作模式统一实现 `IWorkMode` (`begin()` / `loop()`) 生命周期契约，采用编译期静态实例注册（零堆碎片）：
@@ -63,8 +63,9 @@ AnyPort 智能工业网关系统固件 v2.3，基于 **ESP32-C3 (`Dual485-Contro
 
 | 功能模块 | 引脚 / 协议 | ESP32-C3 引脚 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **W5500 (SPI)** | SCK / MISO / MOSI | GPIO 12 / 10 / 13 | 高速以太网通信（需 DIO Flash 模式） |
+| **W5500 (SPI)** | SCK / MISO / MOSI | GPIO 12 / 10 / 20 | 高速以太网通信（需 DIO Flash 模式） |
 | | CS / RST / INT | GPIO 1 / 7 / 0 | 硬件复位与中断引脚 |
+| **I2C (CN1)** | SCL / SDA | GPIO 13 / 21 | 预留外部 I2C 接口（需 DIO Flash 模式） |
 | **RS485-1 (J1)** | RX / TX | GPIO 2 / 3 | 主站侧端子 / 通道 0 (`UART1` / 双主站下 `UART0`) |
 | **RS485-2 (J3)** | RX / TX | GPIO 5 / 4 | 从站侧端子 / 通道 1 (`UART1`) |
 | **维护唤醒键** | BOOT 按键 | GPIO 9 | 运行中短按免重启唤醒 3 分钟临时维护 AP (`anyport`) |

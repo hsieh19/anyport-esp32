@@ -23,3 +23,8 @@ extern uint8_t g_macAddress[6];
 void initWifi();
 void initSpiAndEthernet();
 void networkLoop();
+
+// W5500 是否在位 (支持热插拔，运行期可能变化)
+bool ethIsHardwareReady();
+// 有线链路是否可作为出口 (在位 + Link UP + 已有 IP 与网关)
+bool ethIsOnline();

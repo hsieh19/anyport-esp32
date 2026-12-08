@@ -1,4 +1,5 @@
 #include "NetworkManager.h"
+#include <esp_mac.h>
 #include <esp_wifi.h>
 
 uint8_t g_macAddress[6];
@@ -8,6 +9,20 @@ static unsigned long s_tempApIdleSinceMs = 0;
 static const unsigned long TEMP_AP_IDLE_TIMEOUT_MS = 180000UL; // 无客户端连接持续 3 分钟后关闭临时 AP
 static unsigned long s_lastReconnectAttemptMs = 0;
 static const unsigned long WIFI_RECONNECT_INTERVAL_MS = 20000UL; // STA 断线后台重连间隔 (20s)
+static bool s_wifiWasConnected = false;
+
+// W5500 异步链路巡检状态
+static bool s_ethHardwareReady = false;
+static bool s_ethLinkUp = false;
+static unsigned long s_ethLastCheckMs = 0;
+static unsigned long s_ethLastPhyRetryMs = 0;
+static uint8_t s_ethRetryCount = 0; // 连续 PHY 恢复次数 (仅用于决定重试间隔)
+static uint8_t s_ethPhyMode = 0;    // 0=HW 自协商, 1=强制 100M FD, 2=回到 HW，循环
+static unsigned long s_ethLastProbeMs = 0;
+static const unsigned long ETH_HOTPLUG_PROBE_INTERVAL_MS = 3000UL;
+static const unsigned long ETH_PHY_SLOW_RETRY_INTERVAL_MS = 15000UL;
+static const unsigned long ETH_LINK_POLL_INTERVAL_MS = 500UL;
+static const unsigned long ETH_PHY_RETRY_INTERVAL_MS = 4000UL;
 
 // BOOT 键 (GPIO 9) 非阻塞消抖状态
 static bool s_bootKeyPressed = false;
@@ -17,12 +32,12 @@ static const unsigned long BOOT_KEY_DEBOUNCE_MS = 80UL;
 
 // 统一应用工业级 WiFi 射频与低延迟优化：
 // 1. 彻底关闭 Modem Sleep 省电休眠 (WIFI_PS_NONE)，消除数千毫秒的 DTIM 唤醒延迟与弱信号丢包
-// 2. 锁定最大发射功率 19.5dBm，增强弱信号边缘上行回传穿透力
+// 2. W5500 在位时降至 15dBm 降低瞬态峰值电流防止供电跌落；无 W5500 时锁定 19.5dBm 最大功率
 // 3. 锁定 20MHz 窄频宽 (HT20)，降低 3dB 底噪并提升工业现场抗邻频干扰与接收灵敏度
 static void applyWifiRfOptimizations() {
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
-  WiFi.setTxPower(WIFI_POWER_19_5dBm);
+  WiFi.setTxPower(s_ethHardwareReady ? WIFI_POWER_15dBm : WIFI_POWER_19_5dBm);
   esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
 }
 
@@ -48,23 +63,37 @@ static void enableTempMaintenanceAp(const char *reason) {
 }
 
 // -----------------------
-// 1. W5500 PHYCFGR 寄存器底层操作 (0x002E)
+// 1. W5500 底层 SPI 寄存器诊断与 PHYCFGR 操作
 // -----------------------
-static void writePhyCfgr(uint8_t value) {
-  uint8_t cmd[3] = {0x00, 0x2E, 0x04};
-  digitalWrite(PIN_W5500_CS, LOW);
-  SPI.transfer(cmd, 3);
-  SPI.transfer(value);
-  digitalWrite(PIN_W5500_CS, HIGH);
-}
-
-static uint8_t readPhyCfgr() {
-  uint8_t cmd[3] = {0x00, 0x2E, 0x00};
+static uint8_t readW5500CommonReg(uint16_t addr) {
+  uint8_t cmd[3] = {static_cast<uint8_t>(addr >> 8),
+                    static_cast<uint8_t>(addr & 0xFF), 0x00};
+  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
   digitalWrite(PIN_W5500_CS, LOW);
   SPI.transfer(cmd, 3);
   uint8_t val = SPI.transfer(0x00);
   digitalWrite(PIN_W5500_CS, HIGH);
+  SPI.endTransaction();
   return val;
+}
+
+static void writeW5500CommonReg(uint16_t addr, uint8_t value) {
+  uint8_t cmd[3] = {static_cast<uint8_t>(addr >> 8),
+                    static_cast<uint8_t>(addr & 0xFF), 0x04};
+  SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
+  digitalWrite(PIN_W5500_CS, LOW);
+  SPI.transfer(cmd, 3);
+  SPI.transfer(value);
+  digitalWrite(PIN_W5500_CS, HIGH);
+  SPI.endTransaction();
+}
+
+static void writePhyCfgr(uint8_t value) {
+  writeW5500CommonReg(0x002E, value);
+}
+
+static uint8_t readPhyCfgr() {
+  return readW5500CommonReg(0x002E);
 }
 
 static void resetW5500Phy(uint8_t opmdc, bool hardwareMode) {
@@ -88,17 +117,8 @@ static void resetW5500Phy(uint8_t opmdc, bool hardwareMode) {
           opmdc == 0x07 ? "Auto-Negotiation" : "Forced 100M FD");
 }
 
-static bool waitForLink(unsigned long timeoutMs) {
-  unsigned long start = millis();
-  while (millis() - start < timeoutMs) {
-    if (Ethernet.linkStatus() == LinkON) return true;
-    delay(100);
-  }
-  return false;
-}
-
 static void applyEthConfig() {
-  WiFi.macAddress(g_macAddress);
+  esp_read_mac(g_macAddress, ESP_MAC_WIFI_STA);
   g_macAddress[0] = (g_macAddress[0] & 0xFC) | 0x02;
 
   if (g_ethConfig.valid) {
@@ -112,15 +132,117 @@ static void applyEthConfig() {
   }
 }
 
+static bool ethChipPresent() {
+  return readW5500CommonReg(0x0039) == 0x04; // W5500 VERSIONR
+}
+
+static void ethHardwareReset() {
+  digitalWrite(PIN_W5500_RST, LOW);
+  delay(20);
+  digitalWrite(PIN_W5500_RST, HIGH);
+  delay(50);
+}
+
+// W5500 在位状态切换：同步 WiFi 功率策略 (在位 15dBm / 缺失 19.5dBm)
+static void ethSetHardwareReady(bool ready) {
+  if (s_ethHardwareReady == ready) return;
+  s_ethHardwareReady = ready;
+  s_ethLinkUp = false;
+  s_ethRetryCount = 0;
+  s_ethPhyMode = 0;
+  if (WiFi.getMode() != WIFI_OFF) {
+    WiFi.setTxPower(ready ? WIFI_POWER_15dBm : WIFI_POWER_19_5dBm);
+  }
+}
+
+// 热插拔：W5500 缺失时周期探测 VERSIONR，发现后重新初始化
+static void ethHotplugProbe(unsigned long now) {
+  if (now - s_ethLastProbeMs < ETH_HOTPLUG_PROBE_INTERVAL_MS) return;
+  s_ethLastProbeMs = now;
+  if (!ethChipPresent()) return;
+
+  APP_PRINTLN("[W5500] Hardware detected (hot-plug), initializing...");
+  ethHardwareReset();
+  applyEthConfig();
+  if (Ethernet.hardwareStatus() == EthernetNoHardware) return;
+  s_ethLastCheckMs = s_ethLastPhyRetryMs = now;
+  ethSetHardwareReady(true);
+  APP_LOG("[W5500] Ready, IP: %s", Ethernet.localIP().toString().c_str());
+}
+
+static void ethLinkLoop(unsigned long now) {
+  if (!s_ethHardwareReady) {
+    ethHotplugProbe(now);
+    return;
+  }
+  if (now - s_ethLastCheckMs < ETH_LINK_POLL_INTERVAL_MS) {
+    return;
+  }
+  s_ethLastCheckMs = now;
+
+  // 芯片被拔出：标记不可用，交由热插拔探测恢复
+  if (!ethChipPresent()) {
+    APP_PRINTLN("[W5500] Hardware removed");
+    ethSetHardwareReady(false);
+    return;
+  }
+
+  bool linkOn = (Ethernet.linkStatus() == LinkON);
+  if (linkOn) {
+    if (!s_ethLinkUp) {
+      s_ethLinkUp = true;
+      s_ethRetryCount = 0;
+      s_ethPhyMode = 0;
+      APP_PRINTLN("[W5500] Link UP");
+    }
+    return;
+  }
+
+  if (s_ethLinkUp) {
+    s_ethLinkUp = false;
+    s_ethLastPhyRetryMs = now;
+    APP_PRINTLN("[W5500] Link DOWN");
+  }
+
+  // 前 3 次每 4s 重试，之后降为每 15s
+  unsigned long retryInterval = (s_ethRetryCount < 3)
+                                    ? ETH_PHY_RETRY_INTERVAL_MS
+                                    : ETH_PHY_SLOW_RETRY_INTERVAL_MS;
+  if (now - s_ethLastPhyRetryMs < retryInterval) {
+    return;
+  }
+  s_ethLastPhyRetryMs = now;
+
+  // 非阻塞多轮 PHY 自适应恢复：HW 自协商 -> 强制 100M FD -> 回到 HW 自协商
+  uint8_t stage = s_ethPhyMode;
+  s_ethPhyMode = (s_ethPhyMode + 1) % 3;
+  if (s_ethRetryCount < 3) {
+    s_ethRetryCount++;
+  }
+  if (stage == 0) {
+    APP_PRINTLN("[W5500] PHY reset (HW mode)...");
+    resetW5500Phy(0x07, true);
+  } else if (stage == 1) {
+    APP_PRINTLN("[W5500] Forced 100M FD (SW mode)...");
+    resetW5500Phy(0x03, false);
+  } else {
+    APP_PRINTLN("[W5500] Back to HW mode...");
+    resetW5500Phy(0x07, true);
+  }
+}
+
 // -----------------------
 // 2. WiFi / NTP / W5500 初始化接口实现
 // -----------------------
 void initWifi() {
   pinMode(PIN_BOOT_KEY, INPUT_PULLUP);
+  APP_LOG("[WiFi] TX Power policy: %s",
+          s_ethHardwareReady ? "15.0dBm (W5500 present)" : "19.5dBm (No W5500)");
   WiFi.persistent(false);
   WiFi.disconnect(true);
   delay(100);
 
+  s_wifiWasConnected = false;
   if (g_wifiStaConfig.valid) {
     WiFi.mode(WIFI_STA);
     applyWifiRfOptimizations();
@@ -141,7 +263,7 @@ void initWifi() {
     WiFi.begin(g_wifiStaConfig.ssid.c_str(), g_wifiStaConfig.password.c_str());
 
     unsigned long start = millis();
-    const unsigned long timeoutMs = 15000;
+    const unsigned long timeoutMs = 5000;
     while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
       delay(100);
     }
@@ -155,6 +277,7 @@ void initWifi() {
       s_tempApActive = false;
       s_lastReconnectAttemptMs = millis();
     } else {
+      s_wifiWasConnected = true;
       IPAddress staIp = WiFi.localIP();
       APP_LOG("[WiFi] STA connected, IP: %s, BSSID: %s, RSSI: %d dBm",
               staIp.toString().c_str(), WiFi.BSSIDstr().c_str(), WiFi.RSSI());
@@ -181,6 +304,9 @@ void initWifi() {
 void networkLoop() {
   unsigned long now = millis();
 
+  // 0. W5500 异步链路巡检与恢复
+  ethLinkLoop(now);
+
   // 1. 非阻塞轮询板载 BOOT 键 (GPIO 9，按下为 LOW)，80ms 消抖唤醒/续期 3 分钟临时维护 AP
   bool isLow = (digitalRead(PIN_BOOT_KEY) == LOW);
   if (isLow) {
@@ -199,8 +325,30 @@ void networkLoop() {
     s_bootKeyHandled = false;
   }
 
-  // 2. STA 异常掉线后台自动重连兜底巡检 (无 AP 客户端正在配网时每 20s 触发一次重连)
-  if (g_wifiStaConfig.valid && WiFi.status() != WL_CONNECTED) {
+  // 2. 监听 STA 异步连网状态跃迁与断线重连
+  bool staConnected = (WiFi.status() == WL_CONNECTED);
+  if (staConnected && !s_wifiWasConnected) {
+    s_wifiWasConnected = true;
+    IPAddress staIp = WiFi.localIP();
+    APP_LOG("[WiFi] STA connected, IP: %s, BSSID: %s, RSSI: %d dBm",
+            staIp.toString().c_str(), WiFi.BSSIDstr().c_str(), WiFi.RSSI());
+    if (staIp[0] == 192 && staIp[1] == 168 && staIp[2] == 4) {
+      APP_PRINTLN("[WiFi] Warning: STA subnet (192.168.4.x) conflicts with SoftAP, shutting down AP");
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_STA);
+      applyWifiRfOptimizations();
+      s_tempApActive = false;
+    } else if (WiFi.getMode() & WIFI_AP) {
+      // 仅当 SoftAP 实际在运行时才启动空闲倒计时 (如 STA 超时后以 AP+STA 兜底的场景)
+      s_tempApActive = true;
+      s_tempApIdleSinceMs = now;
+    }
+  } else if (!staConnected && s_wifiWasConnected) {
+    s_wifiWasConnected = false;
+  }
+
+  // STA 异常掉线后台自动重连兜底巡检 (无 AP 客户端正在配网时每 20s 触发一次重连)
+  if (g_wifiStaConfig.valid && !staConnected) {
     if (now - s_lastReconnectAttemptMs >= WIFI_RECONNECT_INTERVAL_MS) {
       s_lastReconnectAttemptMs = now;
       if (WiFi.softAPgetStationNum() == 0) {
@@ -214,7 +362,7 @@ void networkLoop() {
   if (!s_tempApActive) return;
 
   // 仅在 STA 已连网且 AP 无客户端接入时累计空闲时间；有客户端连接时自动顺延
-  if (WiFi.status() != WL_CONNECTED || WiFi.softAPgetStationNum() > 0) {
+  if (!staConnected || WiFi.softAPgetStationNum() > 0) {
     s_tempApIdleSinceMs = now;
     return;
   }
@@ -228,6 +376,14 @@ void networkLoop() {
   }
 }
 
+bool ethIsHardwareReady() { return s_ethHardwareReady; }
+
+bool ethIsOnline() {
+  return s_ethHardwareReady && Ethernet.linkStatus() == LinkON &&
+         static_cast<uint32_t>(Ethernet.localIP()) != 0 &&
+         static_cast<uint32_t>(Ethernet.gatewayIP()) != 0;
+}
+
 void initSpiAndEthernet() {
   // === 步骤 1: 硬件复位 ===
   pinMode(PIN_W5500_CS, OUTPUT);
@@ -235,62 +391,41 @@ void initSpiAndEthernet() {
   pinMode(PIN_W5500_RST, OUTPUT);
 
   digitalWrite(PIN_W5500_RST, LOW);
-  delay(50);
+  delay(20);
   digitalWrite(PIN_W5500_RST, HIGH);
-  delay(300);
+  delay(50);
 
   // === 步骤 2: 启动 SPI ===
   pinMode(PIN_W5500_INT, INPUT_PULLUP);
   SPI.begin(PIN_W5500_SCK, PIN_W5500_MISO, PIN_W5500_MOSI, -1);
+  APP_LOG("[W5500] SPI VERSIONR=0x%02X", readW5500CommonReg(0x0039));
+
   Ethernet.init(static_cast<uint8_t>(PIN_W5500_CS));
 
-  // === 步骤 3: 初始化 MAC/IP ===
+  // === 步骤 3: 初始化 MAC/IP (内部 W5100.init 自带 560ms 复位稳态延时) ===
   applyEthConfig();
 
   uint8_t hwStatus = Ethernet.hardwareStatus();
   if (hwStatus == EthernetNoHardware) {
+    s_ethHardwareReady = false;
     APP_PRINTLN("[W5500] No hardware detected. Skipping Ethernet.");
     return;
   }
-  APP_LOG("[W5500] Hardware detected (chip: %d)", hwStatus);
-  APP_LOG("[W5500] IP: %s", Ethernet.localIP().toString().c_str());
+  s_ethHardwareReady = true;
+  APP_LOG("[W5500] Hardware detected (chip: %d), IP: %s", hwStatus,
+          Ethernet.localIP().toString().c_str());
 
-  // === 步骤 4: MAC 地址抖动 ===
-  unsigned long jitter =
-      (((unsigned long)g_macAddress[4] << 8) | g_macAddress[5]) % 501;
-  APP_LOG("[W5500] PHY init jitter: %lu ms", jitter);
-  if (jitter > 0) delay(jitter);
+  // === 步骤 4: 快速链路状态检查（未立即建链则交由 networkLoop 异步协商） ===
+  s_ethLastCheckMs = millis();
+  s_ethLastPhyRetryMs = s_ethLastCheckMs;
+  s_ethRetryCount = 0;
+  s_ethPhyMode = 0;
 
-  uint8_t phyCfg = readPhyCfgr();
-  APP_LOG("[W5500] PHYCFGR after init: 0x%02X", phyCfg);
-
-  // === 步骤 5: 多轮自适应链路建立 ===
-  APP_PRINTLN("[W5500] Round 0: Waiting for natural link...");
-  if (waitForLink(4000)) {
-    APP_PRINTLN("[W5500] Link UP (natural)");
-    return;
+  if (Ethernet.linkStatus() == LinkON) {
+    s_ethLinkUp = true;
+    APP_PRINTLN("[W5500] Link UP");
+  } else {
+    s_ethLinkUp = false;
+    APP_PRINTLN("[W5500] Link pending (async negotiation in loop)");
   }
-
-  APP_PRINTLN("[W5500] Round 1: PHY reset (HW mode)...");
-  resetW5500Phy(0x07, true);
-  if (waitForLink(3000)) {
-    APP_PRINTLN("[W5500] Link UP (HW mode PHY reset)");
-    return;
-  }
-
-  APP_PRINTLN("[W5500] Round 2: Forced 100M FD (SW mode)...");
-  resetW5500Phy(0x03, false);
-  if (waitForLink(2000)) {
-    APP_PRINTLN("[W5500] Link UP (Forced 100M FD)");
-    return;
-  }
-
-  APP_PRINTLN("[W5500] Round 3: Back to HW mode...");
-  resetW5500Phy(0x07, true);
-  if (waitForLink(3000)) {
-    APP_PRINTLN("[W5500] Link UP (HW mode, retry)");
-    return;
-  }
-
-  APP_PRINTLN("[W5500] Link DOWN (no peer detected)");
 }

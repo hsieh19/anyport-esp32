@@ -3,7 +3,6 @@
 #include "../domain/AppTypes.h"
 #include "../infra/ConfigStore.h"
 #include "../infra/NetworkManager.h"
-#include "../infra/OtaService.h"
 #include "../infra/Rs485Driver.h"
 #include "../modes/BridgeMode.h"
 #include "../modes/BusMonitorMode.h"
@@ -48,7 +47,7 @@ static IWorkMode *resolveWorkMode(WorkMode mode) {
 
 void anyportHardwareInit() {
   Serial.begin(115200);
-  delay(500);
+  delay(150);
 
   // 1. 首先加载持久化配置（确定工作模式及是否静默透传）
   configLoadAll();
@@ -59,8 +58,8 @@ void anyportHardwareInit() {
   if (g_workMode != WorkMode::DUAL_MASTER) {
     initRs485Port();
   }
-  initWifi();
   initSpiAndEthernet();
+  initWifi();
   httpServerInit();
 
   // 3. 解析并启动当前激活的业务工作模式
@@ -77,7 +76,6 @@ void anyportGatewayLoop() {
     s_activeMode->loop();
   }
 
-  otaAutoCheckLoop();
   networkLoop();
   httpServerLoop();
 

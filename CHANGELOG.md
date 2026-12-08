@@ -2,6 +2,20 @@
 
 所有对 AnyPort ESP32 网关固件的重大更改都将记录在此文件中。
 
+## [2.4] - 2026-12-08
+
+### W5500 修复与有线管理
+
+- **修复 W5500 无法连接**：原理图确认 MOSI 实际为 `GPIO20`（原误配 `GPIO13`，后者现为 I2C SCL；I2C SDA 为 `GPIO21`），`AppTypes.h` 引脚定义同步更新。
+- **启动提速（约 18s → 约 5s）**：W5500 链路协商改为主循环异步巡检（PHY 重试顺序：硬件自协商 → 强制 100M → 回到硬件自协商，前 3 次间隔 4s，之后 15s）；开机先初始化以太网再连 WiFi；WiFi STA 开机等待由 15s 缩短至 5s，超时转 AP+STA 后台重连。
+- **WiFi 发射功率自适应**：检测到 W5500 在位时降至 15dBm（降低瞬态峰值电流），无 W5500 时 19.5dBm。
+- **有线（W5500）管理 API**：以太网口 `80` 端口提供与 WiFi 完全一致的 HTTP API 与应急配置页（共用同一路由表），无 WiFi 环境也可远程管理。响应合并为单缓冲分片发送，请求读取超时缩短为 300ms 以降低对主循环的阻塞。
+- **W5500 热插拔**：运行期每 3s 探测芯片 (VERSIONR)，插入后自动初始化、启动有线 API 并恢复功率策略；拔出后自动停止有线 API。
+- **控制台代理 OTA 与流式上传**：移除设备端主动拉取 OTA（删除 `EthHttpClient`、`HTTPClient`/`HTTPUpdate`/`WiFiClientSecure` 依赖及 `/api/ota/check`、`/api/ota/do`，Flash 占用降至 52%）；设备仅保存 `otaApi` 地址，新增 `POST /api/ota/upload`（WiFi 与 W5500 共用 `multipart/form-data` 流式写入，校验镜像头魔数 `0xE9` / `ESP_APP_DESC_MAGIC_WORD` 与可选 MD5，仅在写入校验成功后才保存可回滚版本快照），检查更新、下载固件与本地 `.bin` 上传均由网关控制台完成。
+- **OTA Worker 缓存头完善 (`index.js`)**：`/api/ota/check` 响应补充 `Cache-Control: no-store`，避免浏览器直接检查更新时命中本地缓存。
+- **配置校验**：本机监听端口（Mode 1 模拟器 / Mode 3 协议互转 / Mode 5 桥接 / Mode 6 WiFi 端口）禁止设置为 `80`（管理 API 保留端口）。
+- **临时维护 AP 逻辑**：STA 连上后仅在 SoftAP 实际运行时才启动 180s 空闲倒计时，避免无效日志；STA 超时转 AP+STA 后若稍后连上 WiFi，AP 会在 180s 无客户端后自动关闭。
+
 ## [2.3] - 2026-11-25
 
 ### 新增与系统遥测增强

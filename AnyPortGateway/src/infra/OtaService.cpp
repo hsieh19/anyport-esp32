@@ -1,22 +1,81 @@
 #include "OtaService.h"
 #include "ConfigStore.h"
-#include <ArduinoJson.h>
-#include <Ethernet.h>
-#include <HTTPClient.h>
-#include <HTTPUpdate.h>
-#include <WiFi.h>
-#include <WiFiClientSecure.h>
+#include <Update.h>
+#include <ctype.h>
+#include <esp_app_format.h>
 #include <esp_ota_ops.h>
 
-static String s_otaRemoteVersion = "";
-static String s_otaChangelog = "";
-static String s_otaValidatedUrl = "";
-static bool s_otaUpdateFound = false;
-static unsigned long s_lastOtaCheck = 0;
+static const size_t OTA_HEADER_PROBE_LEN = 128;
 
-const String &otaGetRemoteVersion() { return s_otaRemoteVersion; }
-const String &otaGetChangelog() { return s_otaChangelog; }
-bool otaIsUpdateFound() { return s_otaUpdateFound; }
+static bool s_uploading = false;
+static bool s_headerChecked = false;
+static bool s_updateStarted = false;
+static size_t s_expectedSize = 0;
+static size_t s_written = 0;
+static size_t s_maxPartSize = 0;
+static int s_lastPct = -1;
+static String s_md5Hex;
+static uint8_t s_headerBuf[OTA_HEADER_PROBE_LEN];
+static size_t s_headerLen = 0;
+
+static void resetUploadState() {
+  s_uploading = false;
+  s_headerChecked = false;
+  s_updateStarted = false;
+  s_expectedSize = 0;
+  s_written = 0;
+  s_maxPartSize = 0;
+  s_lastPct = -1;
+  s_md5Hex = "";
+  s_headerLen = 0;
+}
+
+static bool isValidMd5Hex(const String &hex) {
+  if (hex.length() != 32) return false;
+  for (size_t i = 0; i < 32; i++) {
+    if (!isxdigit(static_cast<unsigned char>(hex[i]))) return false;
+  }
+  return true;
+}
+
+static bool validateAppImageHeader(const uint8_t *buf, size_t len, String &errOut) {
+  // 24B esp_image_header + 8B segment_header + 4B esp_app_desc.magic_word
+  if (len < 36 || buf[0] != 0xE9) {
+    errOut = "invalid_firmware_image";
+    return false;
+  }
+  uint32_t magic = static_cast<uint32_t>(buf[32]) |
+                   (static_cast<uint32_t>(buf[33]) << 8) |
+                   (static_cast<uint32_t>(buf[34]) << 16) |
+                   (static_cast<uint32_t>(buf[35]) << 24);
+  if (magic != ESP_APP_DESC_MAGIC_WORD) {
+    errOut = "invalid_app_descriptor";
+    return false;
+  }
+  return true;
+}
+
+static bool writeToFlash(const uint8_t *data, size_t len, String &errOut) {
+  if (len == 0) return true;
+  if (s_maxPartSize > 0 && s_written + len > s_maxPartSize) {
+    errOut = "firmware_too_large";
+    return false;
+  }
+  size_t w = Update.write(const_cast<uint8_t *>(data), len);
+  if (w != len) {
+    errOut = String("flash_write_failed: ") + Update.errorString();
+    return false;
+  }
+  s_written += w;
+  if (s_expectedSize > 0 && g_workMode != WorkMode::TRANSPARENT) {
+    int pct = static_cast<int>((s_written * 100) / s_expectedSize);
+    if (pct != s_lastPct) {
+      s_lastPct = pct;
+      Serial.printf("[OTA] Receiving: %d%%\r", pct);
+    }
+  }
+  return true;
+}
 
 void getBackupPartitionInfo(String &label, bool &canRollback) {
   const esp_partition_t *running = esp_ota_get_running_partition();
@@ -58,122 +117,129 @@ bool executeRollback() {
   return true;
 }
 
-bool validateFirmwareExistence() {
-  if (s_otaRemoteVersion == "") return false;
+bool otaIsUploading() { return s_uploading; }
 
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  String checkUrl =
-      g_otaApiBase + "/api/ota/check?project=anyport&chip=ESP32C3";
-
-  APP_LOG("[OTA] Refreshing URL: %s", checkUrl.c_str());
-  http.begin(client, checkUrl);
-  http.setUserAgent("Mozilla/5.0 AnyPort-Validator");
-  int httpCode = http.GET();
-
-  bool success = false;
-  if (httpCode == 200) {
-    DynamicJsonDocument doc(1024);
-    deserializeJson(doc, http.getString());
-    s_otaValidatedUrl = doc["url"] | "";
-    if (s_otaValidatedUrl != "") success = true;
-  } else {
-    APP_LOG("[OTA] Validation failed, HTTP Code: %d", httpCode);
-  }
-  http.end();
-  return success;
-}
-
-bool isOtaApiConfigured() {
-  if (g_otaApiBase.length() == 0 || !g_otaApiBase.startsWith("http")) {
+bool otaUploadBegin(size_t expectedSize, const String &md5Hex, String &errOut) {
+  if (s_uploading) {
+    errOut = "ota_busy";
     return false;
   }
-  if (g_otaApiBase.indexOf("your-firmware-worker.workers.dev") >= 0) {
+  if (md5Hex.length() > 0 && !isValidMd5Hex(md5Hex)) {
+    errOut = "invalid_md5";
+    return false;
+  }
+  const esp_partition_t *next = esp_ota_get_next_update_partition(NULL);
+  if (!next) {
+    errOut = "no_ota_partition";
+    return false;
+  }
+  if (expectedSize > 0 && expectedSize > next->size) {
+    errOut = "firmware_too_large";
+    return false;
+  }
+
+  resetUploadState();
+  s_uploading = true;
+  s_expectedSize = expectedSize;
+  s_maxPartSize = next->size;
+  s_md5Hex = md5Hex;
+  s_md5Hex.toLowerCase();
+
+  APP_LOG("[OTA] Upload session started (expected=%u, md5=%s)",
+          static_cast<unsigned>(expectedSize),
+          s_md5Hex.length() ? s_md5Hex.c_str() : "none");
+  return true;
+}
+
+bool otaUploadWrite(const uint8_t *data, size_t len, String &errOut) {
+  if (!s_uploading) {
+    errOut = "ota_not_started";
+    return false;
+  }
+  if (len == 0) return true;
+
+  if (!s_headerChecked) {
+    size_t need = OTA_HEADER_PROBE_LEN - s_headerLen;
+    size_t take = (len < need) ? len : need;
+    memcpy(s_headerBuf + s_headerLen, data, take);
+    s_headerLen += take;
+    data += take;
+    len -= take;
+
+    if (s_headerLen < OTA_HEADER_PROBE_LEN) {
+      return true;
+    }
+
+    if (!validateAppImageHeader(s_headerBuf, s_headerLen, errOut)) {
+      APP_LOG("[OTA] Rejected image: %s", errOut.c_str());
+      otaUploadAbort();
+      return false;
+    }
+
+    size_t updateSize =
+        (s_expectedSize > 0) ? s_expectedSize : UPDATE_SIZE_UNKNOWN;
+    if (!Update.begin(updateSize)) {
+      errOut = String("update_begin_failed: ") + Update.errorString();
+      APP_LOG("[OTA] %s", errOut.c_str());
+      otaUploadAbort();
+      return false;
+    }
+    s_updateStarted = true;
+    s_headerChecked = true;
+
+    if (s_md5Hex.length() == 32 && !Update.setMD5(s_md5Hex.c_str())) {
+      errOut = "set_md5_failed";
+      otaUploadAbort();
+      return false;
+    }
+
+    if (!writeToFlash(s_headerBuf, s_headerLen, errOut)) {
+      otaUploadAbort();
+      return false;
+    }
+  }
+
+  if (len > 0 && !writeToFlash(data, len, errOut)) {
+    otaUploadAbort();
     return false;
   }
   return true;
 }
 
-int checkOtaUpdate() {
-  if (!isOtaApiConfigured()) return -3;
-  if (WiFi.status() != WL_CONNECTED && Ethernet.linkStatus() != LinkON)
-    return -2;
-
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  String checkUrl =
-      g_otaApiBase + "/api/ota/check?project=anyport&chip=ESP32C3";
-
-  if (!http.begin(client, checkUrl)) return -1;
-  http.setUserAgent("Mozilla/5.0 AnyPort-Collector/" FIRMWARE_VERSION);
-  int httpCode = http.GET();
-
-  if (httpCode == 200) {
-    DynamicJsonDocument doc(1024);
-    DeserializationError err = deserializeJson(doc, http.getString());
-    http.end();
-    if (err || !doc.containsKey("version")) {
-      return -1;
-    }
-    s_otaRemoteVersion = doc["version"] | "";
-    s_otaChangelog = doc["changelog"] | "";
-    s_otaValidatedUrl = doc["url"] | "";
-    if (s_otaRemoteVersion == "") {
-      return -1;
-    }
-    if (s_otaRemoteVersion != FIRMWARE_VERSION) {
-      s_otaUpdateFound = true;
-      return 1;
-    }
-    s_otaUpdateFound = false;
-    return 0;
+bool otaUploadFinish(String &errOut) {
+  if (!s_uploading) {
+    errOut = "ota_not_started";
+    return false;
   }
-  http.end();
-  return -1;
-}
-
-void otaAutoCheckLoop() {
-  if (!isOtaApiConfigured()) return;
-  static bool firstCheckDone = false;
-  unsigned long now = millis();
-  if (!firstCheckDone && now > 30000) {
-    if (WiFi.status() == WL_CONNECTED || Ethernet.linkStatus() == LinkON) {
-      checkOtaUpdate();
-      s_lastOtaCheck = now;
-      firstCheckDone = true;
-    }
+  if (!s_headerChecked || !s_updateStarted) {
+    errOut = "firmware_too_small";
+    otaUploadAbort();
+    return false;
   }
-  if (now - s_lastOtaCheck > 86400000UL) {
-    if (WiFi.status() == WL_CONNECTED || Ethernet.linkStatus() == LinkON) {
-      checkOtaUpdate();
-      s_lastOtaCheck = now;
-    }
+  if (s_expectedSize > 0 && s_written != s_expectedSize) {
+    errOut = "incomplete_firmware";
+    otaUploadAbort();
+    return false;
   }
-}
 
-void executeFirmwareUpdate() {
-  if (s_otaValidatedUrl == "") return;
+  if (!Update.end(true)) {
+    errOut = String("update_end_failed: ") + Update.errorString();
+    APP_LOG("[OTA] %s", errOut.c_str());
+    otaUploadAbort();
+    return false;
+  }
 
-  // 升级前保存当前版本号到 NVS，供回滚时显示
+  // 仅在校验并提交成功后，才将当前运行版本记录为备用分区可回滚快照
   configSavePrevFirmwareVersion(FIRMWARE_VERSION);
+  APP_LOG("[OTA] Upload complete (%u bytes). Rebooting...",
+          static_cast<unsigned>(s_written));
+  resetUploadState();
+  return true;
+}
 
-  WiFiClientSecure client;
-  client.setInsecure();
-
-  APP_LOG("[OTA] Starting Update with validated URL...");
-
-  httpUpdate.onProgress([](size_t progress, size_t total) {
-    if (g_workMode != WorkMode::TRANSPARENT) {
-      Serial.printf("[OTA] Updating: %d%%\r", (progress * 100) / total);
-    }
-  });
-
-  t_httpUpdate_return ret = httpUpdate.update(client, s_otaValidatedUrl);
-  if (ret == HTTP_UPDATE_FAILED) {
-    APP_LOG("[OTA] Fatal Error: %s", httpUpdate.getLastErrorString().c_str());
-    delay(3000);
+void otaUploadAbort() {
+  if (s_updateStarted) {
+    Update.abort();
   }
-  ESP.restart();
+  resetUploadState();
 }
