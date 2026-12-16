@@ -11,6 +11,9 @@ const Rs485PortConfig &getCurrentRs485Config() {
 
 void rs485Begin(uint32_t baud, uint32_t config) {
   const bool ch2 = (g_rs485Channel == 1);
+  // 未选中的 RS485 通道保持上拉高电平空闲态，避免悬空导致收发指示灯异常或影响 GPIO2 启动状态
+  pinMode(ch2 ? PIN_RS485_1_RX : PIN_RS485_2_RX, INPUT_PULLUP);
+  pinMode(ch2 ? PIN_RS485_1_TX : PIN_RS485_2_TX, INPUT_PULLUP);
   RS485Serial.begin(baud, config, ch2 ? PIN_RS485_2_RX : PIN_RS485_1_RX,
                     ch2 ? PIN_RS485_2_TX : PIN_RS485_1_TX);
 }

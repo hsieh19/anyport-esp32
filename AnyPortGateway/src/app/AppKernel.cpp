@@ -46,6 +46,10 @@ static IWorkMode *resolveWorkMode(WorkMode mode) {
 }
 
 void anyportHardwareInit() {
+  // 释放未启用的预留 I2C 引脚为高阻输入态，防止 GPIO21 (U0TXD 默认高电平) 在 P2 断电时通过上拉电阻向 3V3-OUT 倒灌
+  pinMode(PIN_I2C_SDA, INPUT);
+  pinMode(PIN_I2C_SCL, INPUT);
+
   Serial.begin(115200);
   delay(150);
 

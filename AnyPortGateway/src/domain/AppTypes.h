@@ -20,7 +20,7 @@ static const int PIN_W5500_CS = 1;
 static const int PIN_W5500_RST = 7;
 static const int PIN_W5500_INT = 0;
 
-// 预留 I2C 接口 (CN1, XH-4A)
+// 预留 I2C 接口 (CN1, XH-4A；未启用时初始化为高阻 INPUT；未来启用时主板 R1/R2 需用 1.5kΩ 上拉以克服核心板 GPIO13 D5 LED 下拉)
 static const int PIN_I2C_SCL = 13;
 static const int PIN_I2C_SDA = 21;
 
@@ -36,7 +36,7 @@ static const int PIN_BOOT_KEY = 9;
 // -----------------------
 // 2. 系统常量定义
 // -----------------------
-#define FIRMWARE_VERSION "2.4"
+#define FIRMWARE_VERSION "2.5"
 
 static constexpr const char *WIFI_AP_SSID = "anyport";
 static constexpr const char *WIFI_AP_PASSWORD = "12345678";
