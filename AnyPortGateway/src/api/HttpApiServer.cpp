@@ -1,5 +1,6 @@
 #include "HttpApiServer.h"
 #include "../infra/NetworkManager.h"
+#include "ScanController.h"
 #include "SimulatorController.h"
 #include "SystemController.h"
 #include <Ethernet.h>
@@ -17,7 +18,7 @@ struct ApiRouteEntry {
   HTTPMethod method;
   ApiHandlerFn handler;
 };
-static const size_t MAX_API_ROUTES = 24;
+static const size_t MAX_API_ROUTES = 32;
 static ApiRouteEntry s_routes[MAX_API_ROUTES];
 static size_t s_routeCount = 0;
 
@@ -595,6 +596,7 @@ void httpServerInit() {
   s_uploadRouteCount = 0;
   registerSystemRoutes();
   registerSimulatorRoutes();
+  registerScanRoutes();
 
   s_wifiHttpServer.begin();
 

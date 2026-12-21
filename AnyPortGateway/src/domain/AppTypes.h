@@ -36,7 +36,7 @@ static const int PIN_BOOT_KEY = 9;
 // -----------------------
 // 2. 系统常量定义
 // -----------------------
-#define FIRMWARE_VERSION "2.5"
+#define FIRMWARE_VERSION "2.6"
 
 static constexpr const char *WIFI_AP_SSID = "anyport";
 static constexpr const char *WIFI_AP_PASSWORD = "12345678";
@@ -67,7 +67,8 @@ enum class WorkMode : uint8_t {
   BRIDGE = 3,          // 协议互转模式 (Modbus TCP <-> RTU)
   BUS_MONITOR = 4,     // 总线监听与质量诊断模式 (纯被动嗅探)
   ETH_WIFI_BRIDGE = 5, // 以太网转 WiFi 桥接模式
-  DUAL_MASTER = 6      // 双主站中继网关模式
+  DUAL_MASTER = 6,     // 双主站中继网关模式
+  REGISTER_SCAN = 7    // 寄存器扫描模式 (Modbus RTU/TCP 主动探测)
 };
 
 enum class NetInterface : uint8_t {

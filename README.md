@@ -1,6 +1,6 @@
-# AnyPort ESP32 Gateway Firmware (v2.5)
+# AnyPort ESP32 Gateway Firmware (v2.6)
 
-AnyPort 智能工业网关系统固件 v2.5，基于 **ESP32-C3 (`Dual485-Controller-V1`)** 硬件平台构建。本仓库提供工业级多模协议转换、被动总线质量诊断、双主站防碰撞仲裁中继、RESTful JSON API 及高可用双分区远程更新 (OTA) 固件系统。
+AnyPort 智能工业网关系统固件 v2.6，基于 **ESP32-C3 (`Dual485-Controller-V1`)** 硬件平台构建。本仓库提供工业级多模协议转换、被动总线质量诊断、双主站防碰撞仲裁中继、Modbus 非侵入寄存器扫描、RESTful JSON API 及高可用双分区远程更新 (OTA) 固件系统。
 
 ---
 
@@ -9,7 +9,7 @@ AnyPort 智能工业网关系统固件 v2.5，基于 **ESP32-C3 (`Dual485-Contro
 固件严格遵循 **整洁架构 (Clean Architecture)** 与 **SOLID** 设计原则，采用标准 `.h` / `.cpp` 独立编译单元实施五层单向依赖解耦（源码位于 `AnyPortGateway/src/`）：
 
 ### 1. 领域与协议核心层 (`src/domain/`)
-- **`AppTypes.h`**: 硬件引脚常量、7 大工作模式枚举、全量配置结构体、全局遥测指标结构体 (`SystemTelemetry`) 及统一日志宏。
+- **`AppTypes.h`**: 硬件引脚常量、8 大工作模式枚举、全量配置结构体、全局遥测指标结构体 (`SystemTelemetry`) 及统一日志宏。
 - **`ProtocolUtils.h / .cpp`**: 统一 Modbus CRC16 校验、Hex/Bytes 编解码、IPv4 地址解析与串口配置掩码计算。
 - **`SimulatorDomain.h / .cpp`**: 从站模拟器寄存器池（20000 寄存器/线圈）、变量映射、32 位字节序转换 (`ABCD/DCBA/BADC/CDAB`)、动态变量生成及 Modbus PDU 引擎。
 - **`BusMonitorDomain.h / .cpp`**: 总线被动嗅探 100 条环形报文缓冲区、主从请求-应答 (`Req/Resp`) 自动配对状态机、从站响应耗时 (RTT) 与丢包/异常码/CRC 误码质量统计。
@@ -29,6 +29,7 @@ AnyPort 智能工业网关系统固件 v2.5，基于 **ESP32-C3 (`Dual485-Contro
 - **`BusMonitorMode.h / .cpp` (Mode 4)**: RS485 总线被动监听与通讯质量诊断（纯高阻态只听不发、智能粘包拆帧与物理时延回溯、主从应答配对与 RTT/超时/CRC 误码实时统计）。
 - **`EthWifiBridgeMode.h / .cpp` (Mode 5)**: 以太网与 WiFi 跨网段流量桥接（支持 `WiFi → W5500` 与 `W5500 → WiFi` 双向 × `TCP / UDP` 双协议透明转发）。
 - **`DualMasterMode.h / .cpp` (Mode 6)**: 双主站防碰撞中继网关（硬件双 RS485 物理隔离 + WiFi TCP 主站互斥仲裁，支持总线代理与设备代理双拓扑，原生兼容 AnyControl 平台在线热重载）。
+- **`RegisterScanMode.h / .cpp` (Mode 7)**: Modbus RTU / TCP 非侵入只读寄存器与从站 ID 扫描模式（三阶自动降级探测、非阻塞状态机、结果内存快照）。
 
 ### 4. 接口适配层与应用内核 (`src/api/` & `src/app/`)
 - **`HttpApiServer.h / .cpp`**: RESTful JSON API 服务器基础设施、CORS / PNA 跨域预检与参数校验器。

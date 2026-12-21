@@ -10,6 +10,7 @@
 #include "../modes/EthWifiBridgeMode.h"
 #include "../modes/GatewayMode.h"
 #include "../modes/IWorkMode.h"
+#include "../modes/RegisterScanMode.h"
 #include "../modes/SimulatorMode.h"
 #include "../modes/TransparentMode.h"
 
@@ -21,6 +22,7 @@ static BridgeMode s_bridgeMode;
 static BusMonitorMode s_busMonitorMode;
 static EthWifiBridgeMode s_ethWifiBridgeMode;
 static DualMasterMode s_dualMasterMode;
+static RegisterScanMode s_registerScanMode;
 
 static IWorkMode *s_activeMode = nullptr;
 
@@ -40,6 +42,8 @@ static IWorkMode *resolveWorkMode(WorkMode mode) {
     return &s_ethWifiBridgeMode;
   case WorkMode::DUAL_MASTER:
     return &s_dualMasterMode;
+  case WorkMode::REGISTER_SCAN:
+    return &s_registerScanMode;
   default:
     return nullptr;
   }

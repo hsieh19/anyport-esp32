@@ -22,7 +22,7 @@
 | :-- | :-- | :-- |
 | GET | `/api/sys/status` | 返回全局硬件、双网实时网络参数与总线通信遥测：`version` `firmware` `gatewayName` `mode` `mqttConnected` `rs485Channel` `wifiConnected` `wifiIp` `wifiMask` `wifiGw` `wifiDns` `wifiIsStatic` `ethLink` `ethIp` `ethMask` `ethGw` `ethDns` `ethIsStatic` `cpu` `ram`(%) `flash`(%) `rssi` `chipTemp`(℃) `uptime`(s) `heartbeatInterval` `busLatencyMs` `master1Frames` `master2Frames` `busCrcErrors`。<br>**临时维护 AP 与 IP 回显约定**：无论 DHCP 还是静态 IP 模式，网关每次上电/重启连上路由器后（以及运行中短按板载 `BOOT` 键 `GPIO 9` 时），均会开启 `WIFI_AP_STA` 临时维护热点（`anyport` / `192.168.4.1`，当 STA 子网为 `192.168.4.x` 时跳过）；前端在保存重启后可继续轮询 `/api/sys/status` 获取新分配或变更后的 `wifiIp`，当 AP 连续 3 分钟无客户端连接时自动关闭热点切换为纯 `WIFI_STA`。 |
 | GET | `/api/status` | 轻量状态查询：`mode` `uptime` |
-| POST | `/api/mode` | 请求体 `{"mode":0..6}`，保存工作模式并重启 |
+| POST | `/api/mode` | 请求体 `{"mode":0..7}`，保存工作模式并重启 |
 
 ### 配置管理
 | 方法 | 路径 | 说明 |
@@ -36,7 +36,7 @@
 ```jsonc
 {
   "gatewayName": "AnyPort 网关", // ≤64, 全局网关设备名称
-  "workMode": 0,                 // 0:MQTT网关 1:从站模拟器 2:USB透传 3:协议互转 4:总线监听诊断 5:以太网-WiFi桥接 6:双主站中继
+  "workMode": 0,                 // 0:MQTT网关 1:从站模拟器 2:USB透传 3:协议互转 4:总线监听诊断 5:以太网-WiFi桥接 6:双主站中继 7:寄存器扫描
   "rs485Channel": 0,             // 单串口模式使用的物理通道: 0=485-1(GPIO 2/3), 1=485-2(GPIO 5/4) (模式 5/6 忽略)
   "otaApi": "https://...",       // ≤128, 以 http 开头 (留空表示未配置)
   "rs485_1": { "baud": 9600, "dataBits": 8, "parity": 0, "stopBits": 1 }, // 485-1 全局硬件参数 (GPIO 2/3)
@@ -64,6 +64,14 @@
 | GET | `/api/monitor` | 流式获取总线通讯质量统计 (`stats`：总帧数、请求数、应答数、超时无应答数、CRC 错帧数、异常响应数、当前/最小/最大/平均 RTT 耗时 ms)、监听过滤配置 (`config`) 及最近 100 条报文流 (`logs`：时间戳 `t`、身份 `meta`、从站 `uid`、功能码 `fc`、单次应答耗时 `rtt`、报文 `hex`) |
 | POST | `/api/monitor/config` | 实时更新监听过滤与超时条件 (`filterSlaveId`: 0..247、`filterFuncCode`: 0..127、`timeoutMs`: 100..5000)，免重启即时生效 |
 | POST | `/api/monitor/clear` | 清空环形报文缓冲区并重置全部通讯质量统计指标 |
+
+### 寄存器扫描模式 (Mode 7)
+| 方法 | 路径 | 说明 |
+| :-- | :-- | :-- |
+| POST | `/api/scan/start` | 启动一次非侵入扫描（仅在 Mode 7 空闲态下允许，并发返回 `409`）。清空上次结果并按配置启动状态机。支持 `protocol` (0:RTU 1:TCP)、`scanType` (0:从站ID扫描 1:寄存器扫描)、TCP参数 (`targetIp` `targetPort` `netInterface`)、ID扫描参数 (`startSlaveId` `endSlaveId` `probeFuncCode` `probeAddr`)、寄存器扫描参数 (`slaveId` `funcCode`:1..4 `startAddr` `endAddr` `batchSize`:1..125 `adaptiveSplit`) 及通用时序 (`timeoutMs`:50..3000 `intervalMs`:0..1000) |
+| POST | `/api/scan/stop` | 立即停止当前扫描，保留已获取的扫描结果 |
+| GET | `/api/scan/status` | 查询实时扫描状态 (`state`: `idle`/`running`/`completed`/`stopped`/`error`)、进度 (`totalSteps` `doneSteps` `percent` `currentTarget`)、耗时与统计 (`elapsedMs` `timeoutCount` `errorCount` `truncated` `errorMessage` `slaveCount` `registerCount`) |
+| GET | `/api/scan/result` | 分块流式返回最近一次扫描结果（支持可选分页 `?offset=&limit=`），包含 `slaves` (`[{id, rtt, exc}]`) 与 `registers` (`[{addr, val, fc}]`)，最大缓存 64 个从站 / 512 个寄存器 |
 
 ### 远程固件更新 (OTA)
 | 方法 | 路径 | 说明 |
