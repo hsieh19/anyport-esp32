@@ -8,7 +8,14 @@ static bool s_tempApActive = false;
 static unsigned long s_tempApIdleSinceMs = 0;
 static const unsigned long TEMP_AP_IDLE_TIMEOUT_MS = 180000UL; // 无客户端连接持续 3 分钟后关闭临时 AP
 static unsigned long s_lastReconnectAttemptMs = 0;
-static const unsigned long WIFI_RECONNECT_INTERVAL_MS = 20000UL; // STA 断线后台重连间隔 (20s)
+static const unsigned long WIFI_RECONNECT_INTERVAL_MS = 20000UL;    // 纯 STA 断线后台重连间隔 (20s)
+static const unsigned long AP_STA_RECONNECT_INTERVAL_MS = 60000UL;  // AP+STA 兜底模式重连冷却间隔 (60s)
+static const unsigned long STA_CONNECT_TIMEOUT_MS = 15000UL;        // 开机/后台单次 STA 连接窗口 (15s，覆盖全信道扫描 + 认证 + 慢速 DHCP)
+static const unsigned long AP_STA_RECONNECT_WINDOW_MS = STA_CONNECT_TIMEOUT_MS; // AP+STA 单次脉冲重连最大耗时
+static const unsigned long AP_FALLBACK_GRACE_MS = 180000UL;         // 回退 AP/BOOT 唤醒后前 3 分钟静默保障配网
+static bool s_staRetryActive = false;
+static unsigned long s_staRetryStartMs = 0;
+static unsigned long s_apFallbackGraceUntilMs = 0;
 static bool s_wifiWasConnected = false;
 
 // W5500 异步链路巡检状态
@@ -33,12 +40,25 @@ static const unsigned long BOOT_KEY_DEBOUNCE_MS = 80UL;
 // 统一应用工业级 WiFi 射频与低延迟优化：
 // 1. 彻底关闭 Modem Sleep 省电休眠 (WIFI_PS_NONE)，消除数千毫秒的 DTIM 唤醒延迟与弱信号丢包
 // 2. W5500 在位时降至 15dBm 降低瞬态峰值电流防止供电跌落；无 W5500 时锁定 19.5dBm 最大功率
-// 3. 锁定 20MHz 窄频宽 (HT20)，降低 3dB 底噪并提升工业现场抗邻频干扰与接收灵敏度
+// 3. STA 与 SoftAP 均锁定 20MHz 窄频宽 (HT20)，降低 3dB 底噪并提升工业现场抗邻频干扰与终端兼容性
 static void applyWifiRfOptimizations() {
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
   WiFi.setTxPower(s_ethHardwareReady ? WIFI_POWER_15dBm : WIFI_POWER_19_5dBm);
-  esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+  wifi_mode_t mode = WiFi.getMode();
+  if (mode == WIFI_STA || mode == WIFI_AP_STA) {
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
+  }
+  if (mode == WIFI_AP || mode == WIFI_AP_STA) {
+    esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
+  }
+}
+
+// 停止底层 STA 自动重连与扫描，把单射频完全归还给 SoftAP
+static void stopStaScanForAp() {
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false);
+  s_staRetryActive = false;
 }
 
 // 按 UTF-8 字符边界安全截断字符串至指定字节数以内 (IEEE 802.11 SSID 最大 32 字节)
@@ -95,26 +115,62 @@ static String resolveWifiHostname() {
   return host;
 }
 
+// 按持久化配置发起一次 STA 连接 (Hostname 已在 initWifi 中于 STA 启动前设置)
+static void beginStaConnect() {
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  if (g_wifiStaConfig.staticIp &&
+      static_cast<uint32_t>(g_wifiStaConfig.ip) != 0) {
+    WiFi.config(g_wifiStaConfig.ip, g_wifiStaConfig.gateway,
+                g_wifiStaConfig.subnet, g_wifiStaConfig.dns);
+  }
+  WiFi.begin(g_wifiStaConfig.ssid.c_str(), g_wifiStaConfig.password.c_str());
+}
+
 static void enableTempMaintenanceAp(const char *reason) {
-  IPAddress staIp = WiFi.localIP();
-  if (staIp[0] == 192 && staIp[1] == 168 && staIp[2] == 4) {
+  bool staConnected = (WiFi.status() == WL_CONNECTED);
+  IPAddress staIp = staConnected ? WiFi.localIP() : IPAddress(0, 0, 0, 0);
+  if (staConnected && staIp[0] == 192 && staIp[1] == 168 && staIp[2] == 4) {
     APP_PRINTLN("[WiFi] Warning: STA subnet (192.168.4.x) conflicts with SoftAP, skipping temporary AP");
     s_tempApActive = false;
     return;
   }
 
   String apSsid = resolveApSsid();
-  if (!s_tempApActive) {
-    WiFi.mode(WIFI_AP_STA);
+  // 不变量：只要 SoftAP 开启，关闭底层 autoReconnect，防止单射频被 STA 全信道扫描占满
+  WiFi.setAutoReconnect(false);
+  if (!staConnected && g_wifiStaConfig.valid) {
+    stopStaScanForAp();
+    delay(50);
+  }
+
+  wifi_mode_t curMode = WiFi.getMode();
+  if ((curMode & WIFI_AP) == 0) {
+    WiFi.mode(g_wifiStaConfig.valid ? WIFI_AP_STA : WIFI_AP);
     applyWifiRfOptimizations();
     delay(50);
     WiFi.softAP(apSsid.c_str(), WIFI_AP_PASSWORD);
-    s_tempApActive = true;
   }
-  s_tempApIdleSinceMs = millis();
-  APP_LOG("[WiFi] Temporary maintenance AP active (%s, SSID: %s, AP IP: %s, STA IP: %s, auto-off after 180s idle)",
-          reason, apSsid.c_str(), WiFi.softAPIP().toString().c_str(),
-          staIp.toString().c_str());
+
+  unsigned long now = millis();
+  if (staConnected) {
+    s_tempApActive = true;
+    s_tempApIdleSinceMs = now;
+    APP_LOG("[WiFi] Temporary maintenance AP active (%s, SSID: %s, AP IP: %s, STA IP: %s, auto-off after 180s idle)",
+            reason, apSsid.c_str(), WiFi.softAPIP().toString().c_str(),
+            staIp.toString().c_str());
+  } else if (g_wifiStaConfig.valid) {
+    // STA 未连接时由维护 AP 兜底，重置 3 分钟静默保护期供现场配网
+    s_tempApActive = false;
+    s_apFallbackGraceUntilMs = now + AP_FALLBACK_GRACE_MS;
+    s_lastReconnectAttemptMs = now;
+    APP_LOG("[WiFi] Maintenance AP active (%s, SSID: %s, AP IP: %s, STA disconnected, silent grace 180s)",
+            reason, apSsid.c_str(), WiFi.softAPIP().toString().c_str());
+  } else {
+    s_tempApActive = false;
+    APP_LOG("[WiFi] Provisioning AP active (%s, SSID: %s, AP IP: %s, STA not configured)",
+            reason, apSsid.c_str(), WiFi.softAPIP().toString().c_str());
+  }
 }
 
 // -----------------------
@@ -298,42 +354,43 @@ void initWifi() {
   delay(100);
 
   s_wifiWasConnected = false;
+  s_staRetryActive = false;
+  s_apFallbackGraceUntilMs = 0;
   String apSsid = resolveApSsid();
   String hostname = resolveWifiHostname();
   if (g_wifiStaConfig.valid) {
-    WiFi.mode(WIFI_STA);
+    // Hostname 必须在 STA 网卡启动 (WiFi.mode) 前设置才能被 DHCP 上报
     WiFi.setHostname(hostname.c_str());
+    WiFi.mode(WIFI_STA);
     applyWifiRfOptimizations();
-    // 全信道扫描同名 SSID 并按最强信号 (RSSI) 择优接入，避免多 AP 环境下误连远端弱信号节点
-    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
-    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
     WiFi.setAutoReconnect(true);
 
     if (g_wifiStaConfig.staticIp &&
         static_cast<uint32_t>(g_wifiStaConfig.ip) != 0) {
-      WiFi.config(g_wifiStaConfig.ip, g_wifiStaConfig.gateway,
-                  g_wifiStaConfig.subnet, g_wifiStaConfig.dns);
       APP_PRINT("[WiFi] Static IP configured: ");
       APP_PRINTLN(g_wifiStaConfig.ip);
     }
     APP_PRINT("WiFi Connecting to: ");
     APP_PRINTLN(g_wifiStaConfig.ssid);
-    WiFi.begin(g_wifiStaConfig.ssid.c_str(), g_wifiStaConfig.password.c_str());
+    beginStaConnect();
 
     unsigned long start = millis();
-    const unsigned long timeoutMs = 5000;
-    while (WiFi.status() != WL_CONNECTED && (millis() - start) < timeoutMs) {
+    while (WiFi.status() != WL_CONNECTED && (millis() - start) < STA_CONNECT_TIMEOUT_MS) {
       delay(100);
     }
 
     if (WiFi.status() != WL_CONNECTED) {
-      APP_PRINTLN("WiFi Timed out, using AP+STA mode with background retry");
+      APP_PRINTLN("WiFi Timed out, falling back to AP+STA (STA scan paused for 180s)");
+      stopStaScanForAp();
+      delay(50);
       WiFi.mode(WIFI_AP_STA);
       applyWifiRfOptimizations();
       delay(100);
       WiFi.softAP(apSsid.c_str(), WIFI_AP_PASSWORD);
       s_tempApActive = false;
-      s_lastReconnectAttemptMs = millis();
+      unsigned long now = millis();
+      s_lastReconnectAttemptMs = now;
+      s_apFallbackGraceUntilMs = now + AP_FALLBACK_GRACE_MS;
     } else {
       s_wifiWasConnected = true;
       IPAddress staIp = WiFi.localIP();
@@ -345,6 +402,7 @@ void initWifi() {
       enableTempMaintenanceAp("boot");
     }
   } else {
+    WiFi.setAutoReconnect(false);
     WiFi.mode(WIFI_AP);
     applyWifiRfOptimizations();
     delay(100);
@@ -363,10 +421,11 @@ void initWifi() {
 void networkLoop() {
   unsigned long now = millis();
 
-  // 0. W5500 异步链路巡检与恢复
+  // 0. W5500 异步链路巡检与恢复 (内部 PHY 复位可能耗时 ~60ms，随后刷新 now 防止后续时间差下溢)
   ethLinkLoop(now);
+  now = millis();
 
-  // 1. 非阻塞轮询板载 BOOT 键 (GPIO 9，按下为 LOW)，80ms 消抖唤醒/续期 3 分钟临时维护 AP
+  // 1. 非阻塞轮询板载 BOOT 键 (GPIO 9，按下为 LOW)，80ms 消抖无条件唤醒/续期维护 AP
   bool isLow = (digitalRead(PIN_BOOT_KEY) == LOW);
   if (isLow) {
     if (!s_bootKeyPressed) {
@@ -375,19 +434,22 @@ void networkLoop() {
       s_bootKeyDownMs = now;
     } else if (!s_bootKeyHandled && (now - s_bootKeyDownMs >= BOOT_KEY_DEBOUNCE_MS)) {
       s_bootKeyHandled = true;
-      if (WiFi.status() == WL_CONNECTED) {
-        enableTempMaintenanceAp("BOOT key wakeup");
-      }
+      APP_PRINTLN("[WiFi] BOOT key pressed, waking up maintenance AP...");
+      enableTempMaintenanceAp("BOOT key wakeup");
+      // enableTempMaintenanceAp 内部会阻塞切模式并写入最新 millis()，直接结束本轮防止旧 now 减法下溢触发立即自毁
+      return;
     }
   } else {
     s_bootKeyPressed = false;
     s_bootKeyHandled = false;
   }
 
-  // 2. 监听 STA 异步连网状态跃迁与断线重连
+  // 2. 监听 STA 异步连网状态跃迁与受控断线重连
   bool staConnected = (WiFi.status() == WL_CONNECTED);
+  bool apRunning = ((WiFi.getMode() & WIFI_AP) != 0);
   if (staConnected && !s_wifiWasConnected) {
     s_wifiWasConnected = true;
+    s_staRetryActive = false;
     IPAddress staIp = WiFi.localIP();
     APP_LOG("[WiFi] STA connected, IP: %s, BSSID: %s, RSSI: %d dBm",
             staIp.toString().c_str(), WiFi.BSSIDstr().c_str(), WiFi.RSSI());
@@ -395,22 +457,50 @@ void networkLoop() {
       APP_PRINTLN("[WiFi] Warning: STA subnet (192.168.4.x) conflicts with SoftAP, shutting down AP");
       WiFi.softAPdisconnect(true);
       WiFi.mode(WIFI_STA);
+      WiFi.setAutoReconnect(true);
       applyWifiRfOptimizations();
       s_tempApActive = false;
-    } else if (WiFi.getMode() & WIFI_AP) {
-      // 仅当 SoftAP 实际在运行时才启动空闲倒计时 (如 STA 超时后以 AP+STA 兜底的场景)
+    } else if (apRunning) {
+      // SoftAP 正在运行时，启动 180s 空闲自毁倒计时，保持 autoReconnect=false 直到 AP 关闭
       s_tempApActive = true;
       s_tempApIdleSinceMs = now;
     }
   } else if (!staConnected && s_wifiWasConnected) {
     s_wifiWasConnected = false;
+    s_lastReconnectAttemptMs = now;
+    if (apRunning) {
+      // AP 运行期间若 STA 掉线，立即停掉扫描防止干扰 AP
+      stopStaScanForAp();
+    }
   }
 
-  // STA 异常掉线后台自动重连兜底巡检 (无 AP 客户端正在配网时每 20s 触发一次重连)
+  // STA 断线重连策略：
+  // - AP 运行中 (WIFI_AP_STA)：前 180s 静默保障现场配网；之后仅在无 AP 客户端时每 60s 脉冲尝试 15s，超时或有客户端接入立即停扫归还射频
+  // - 纯 STA 模式 (AP 关闭)：底层 autoReconnect=true 已生效，每 20s 兜底一次 reconnect
   if (g_wifiStaConfig.valid && !staConnected) {
-    if (now - s_lastReconnectAttemptMs >= WIFI_RECONNECT_INTERVAL_MS) {
-      s_lastReconnectAttemptMs = now;
-      if (WiFi.softAPgetStationNum() == 0) {
+    if (apRunning) {
+      bool hasApClient = (WiFi.softAPgetStationNum() > 0);
+      if (s_staRetryActive) {
+        if (hasApClient || (now - s_staRetryStartMs >= AP_STA_RECONNECT_WINDOW_MS)) {
+          APP_PRINTLN(hasApClient
+                          ? "[WiFi] AP client connected, aborting background STA retry"
+                          : "[WiFi] Background STA retry timed out, returning radio to SoftAP");
+          stopStaScanForAp();
+          s_lastReconnectAttemptMs = now;
+        }
+      } else if (!hasApClient &&
+                 static_cast<long>(now - s_apFallbackGraceUntilMs) >= 0 &&
+                 (now - s_lastReconnectAttemptMs >= AP_STA_RECONNECT_INTERVAL_MS)) {
+        APP_PRINTLN("[WiFi] Triggering 15s background STA retry pulse...");
+        WiFi.setAutoReconnect(false);
+        beginStaConnect();
+        s_staRetryActive = true;
+        s_staRetryStartMs = now;
+        s_lastReconnectAttemptMs = now;
+      }
+    } else {
+      if (now - s_lastReconnectAttemptMs >= WIFI_RECONNECT_INTERVAL_MS) {
+        s_lastReconnectAttemptMs = now;
         APP_PRINTLN("[WiFi] STA disconnected, triggering background reconnect...");
         WiFi.reconnect();
       }
@@ -430,6 +520,7 @@ void networkLoop() {
     APP_PRINTLN("[WiFi] Temporary maintenance AP idle for 180s, shutting down SoftAP...");
     WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
     applyWifiRfOptimizations();
     s_tempApActive = false;
   }

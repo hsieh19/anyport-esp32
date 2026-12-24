@@ -2,6 +2,17 @@
 
 所有对 AnyPort ESP32 网关固件的重大更改都将记录在此文件中。
 
+## [2.8] - 2026-12-24
+
+### WiFi 回退 AP 无法连接与 BOOT 键唤醒修复 (`NetworkManager.cpp`)
+
+- **修复 STA 连接失败后回退 AP 无法接入**：ESP32-C3 单射频下，STA 超时后底层 `autoReconnect` 持续全信道扫描抢占射频，导致 SoftAP 握手超时。现回退时先 `setAutoReconnect(false)` 再 `disconnect(false)` 停止扫描，并给予 180s 静默配网保护期；之后仅在 AP 无客户端时每 60s 发起一次最长 15s 的受控重连，超时或有客户端接入立即归还射频。
+- **建立「SoftAP 开启即禁用 autoReconnect」不变量**：仅当临时 AP 关闭、回到纯 STA 模式时才恢复 `autoReconnect`，避免 AP 运行期间 STA 掉线再次瘫痪 AP。
+- **开机 STA 连接超时由 5s 放宽至 15s**，覆盖全信道扫描 + 认证 + 慢速 DHCP，避免慢网络被误判失败。
+- **修复 BOOT 键 (GPIO 9) 无法唤醒 AP**：移除 `WL_CONNECTED` 前置条件，任何状态下按键均可唤醒/续期维护 AP；修复 `networkLoop()` 中因唤醒耗时导致旧 `now - s_tempApIdleSinceMs` 无符号下溢、AP 启动 0ms 后立刻自毁的缺陷。
+- **修复 STA Hostname 可能不生效**：`WiFi.setHostname()` 移至 `WiFi.mode(WIFI_STA)` 之前调用。
+- SoftAP 同步锁定 HT20 频宽；未配置 WiFi 时按 BOOT 键输出准确的配网 AP 日志。
+
 ## [2.7] - 2026-12-24
 
 ### 双主站中继性能优化与多设备热点识别
