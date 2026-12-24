@@ -57,6 +57,15 @@ static unsigned long getInterFrameGapMs(uint32_t baud) {
   return 4;
 }
 
+// 根据波特率计算从站应答帧尾静默超时 (3.5T + 合理裕量，避免写死 20ms 拉高延迟)
+static unsigned long getSlaveFrameTimeoutMs(uint32_t baud) {
+  if (baud == 0) baud = 9600;
+  if (baud <= 2400) return 25;
+  if (baud <= 4800) return 15;
+  if (baud <= 9600) return 10;
+  return 6;
+}
+
 static bool isValidCrcFrame(const uint8_t *buf, size_t len) {
   if (len < 4) return false;
   uint16_t rxCrc = (buf[len - 1] << 8) | buf[len - 2];
@@ -76,7 +85,66 @@ static size_t getExpectedMasterReqLen(const uint8_t *buf, size_t availLen) {
     size_t total = static_cast<size_t>(9 + byteCount);
     return (byteCount > 0 && total <= 256) ? total : 0;
   }
-  return 8;
+  return 0;
+}
+
+// 从主站接收缓冲区中提取最新一帧合法 Modbus RTU 请求 (兼容前导杂波与多帧粘包)
+// filterSlaveId == 0 表示匹配任意合法从站地址 (1..247)
+static bool extractValidMasterRequest(const uint8_t *buf, size_t len,
+                                      uint8_t filterSlaveId,
+                                      const uint8_t *&outPtr, size_t &outLen) {
+  outPtr = nullptr;
+  outLen = 0;
+  if (len < 4) return false;
+
+  // 快路径：整包本身即合法帧
+  if ((filterSlaveId == 0 || buf[0] == filterSlaveId) &&
+      isValidCrcFrame(buf, len)) {
+    outPtr = buf;
+    outLen = len;
+    return true;
+  }
+
+  // 防粘包 & 去前导毛刺扫描：若粘连多帧，优先保留最后一帧（最新请求）
+  for (size_t off = 0; off + 8 <= len; off++) {
+    uint8_t uid = buf[off];
+    if (filterSlaveId != 0) {
+      if (uid != filterSlaveId) continue;
+    } else if (uid == 0 || uid > 247) {
+      continue;
+    }
+
+    size_t expLen = getExpectedMasterReqLen(buf + off, len - off);
+    if (expLen >= 8 && off + expLen <= len &&
+        isValidCrcFrame(buf + off, expLen)) {
+      outPtr = buf + off;
+      outLen = expLen;
+      off += expLen - 1;
+    }
+  }
+  return outPtr != nullptr;
+}
+
+// 从从站响应缓冲中剥离可能的前导毛刺，提取与请求匹配的合法 Modbus RTU 应答帧
+static size_t normalizeSlaveResponse(const uint8_t *reqBuf, size_t reqLen,
+                                     uint8_t *respBuf, size_t respLen) {
+  if (respLen < 4) return respLen;
+  if (isValidCrcFrame(respBuf, respLen)) return respLen;
+  if (!reqBuf || reqLen < 2) return respLen;
+
+  uint8_t expectUid = reqBuf[0];
+  uint8_t expectFc = reqBuf[1];
+  for (size_t off = 1; off + 4 <= respLen; off++) {
+    if (respBuf[off] != expectUid) continue;
+    uint8_t fc = respBuf[off + 1];
+    if (fc != expectFc && fc != (expectFc | 0x80)) continue;
+    size_t rem = respLen - off;
+    if (isValidCrcFrame(respBuf + off, rem)) {
+      memmove(respBuf, respBuf + off, rem);
+      return rem;
+    }
+  }
+  return respLen;
 }
 
 static size_t forwardAndCollectResponse(const uint8_t *reqBuf, size_t reqLen,
@@ -92,19 +160,33 @@ static size_t forwardAndCollectResponse(const uint8_t *reqBuf, size_t reqLen,
   size_t respLen = 0;
   unsigned long startTime = millis();
   unsigned long lastByteTime = millis();
-  const unsigned long frameTimeoutMs = 20;
+  const unsigned long frameTimeoutMs =
+      getSlaveFrameTimeoutMs(g_rs485_2Config.baud);
 
   while (millis() - startTime < timeoutMs) {
-    if (RS485Serial.available()) {
-      respBuf[respLen++] = RS485Serial.read();
-      lastByteTime = millis();
+    if (RS485Serial.available() > 0) {
+      // 一次性读空硬件 FIFO，避免每字节 delay(1) 导致长帧延迟飙升
+      while (RS485Serial.available() > 0 && respLen < maxRespLen) {
+        respBuf[respLen++] = RS485Serial.read();
+        lastByteTime = millis();
+      }
       if (respLen >= maxRespLen) break;
-    } else if (respLen > 0 && (millis() - lastByteTime > frameTimeoutMs)) {
-      break;
+    } else if (respLen > 0) {
+      if (millis() - lastByteTime >= frameTimeoutMs) {
+        break;
+      }
+      // 已开始接收从站字节：不再调 httpServerLoop()，避免阻塞打断收帧
+      delayMicroseconds(200);
+    } else {
+      // 尚未收到首字节：仅在等待超过 20ms 后再服务 HTTP，兼顾低延迟与防假死
+      if (millis() - startTime >= 20) {
+        httpServerLoop();
+      }
+      delay(1);
     }
-    httpServerLoop();
-    delay(1);
   }
+
+  respLen = normalizeSlaveResponse(reqBuf, reqLen, respBuf, respLen);
 
   if (respLen > 0) {
     g_telemetry.lastBusLatencyMs = millis() - startTime;
@@ -218,34 +300,17 @@ void DualMasterMode::loop() {
       if (g_dualMasterConfig.proxyMode == 1) {
         // 模式 B：双主站设备代理 (485-1 挂在公共多点总线上，仅认领发给 slaveId 的请求)
         uint8_t targetId = g_dualMasterConfig.slaveId;
-        if (s_masterRxBuf[0] == targetId &&
-            isValidCrcFrame(s_masterRxBuf, s_masterRxLen)) {
-          reqPtr = s_masterRxBuf;
-          reqLen = s_masterRxLen;
-        } else {
-          // 防粘包扫描：从多点总线粘连缓冲中剥离并发给 targetId 的主站请求帧
-          for (size_t off = 0; off + 8 <= s_masterRxLen; off++) {
-            if (s_masterRxBuf[off] != targetId) continue;
-            size_t expLen = getExpectedMasterReqLen(
-                s_masterRxBuf + off, s_masterRxLen - off);
-            if (expLen >= 8 && off + expLen <= s_masterRxLen &&
-                isValidCrcFrame(s_masterRxBuf + off, expLen)) {
-              reqPtr = s_masterRxBuf + off;
-              reqLen = expLen;
-              break;
-            }
-          }
+        if (!extractValidMasterRequest(s_masterRxBuf, s_masterRxLen, targetId,
+                                       reqPtr, reqLen)) {
           // 仅当报文以目标从站地址开头但自身校验失败时才计入 CRC 错误，忽略其它从站流量
-          if (!reqPtr && s_masterRxBuf[0] == targetId) {
+          if (s_masterRxBuf[0] == targetId) {
             g_telemetry.busCrcErrorCount++;
           }
         }
       } else {
         // 模式 A：双主站总线代理 (485-1 接原主站出口，代理整条从站总线)
-        if (isValidCrcFrame(s_masterRxBuf, s_masterRxLen)) {
-          reqPtr = s_masterRxBuf;
-          reqLen = s_masterRxLen;
-        } else {
+        if (!extractValidMasterRequest(s_masterRxBuf, s_masterRxLen, 0, reqPtr,
+                                       reqLen)) {
           g_telemetry.busCrcErrorCount++;
         }
       }

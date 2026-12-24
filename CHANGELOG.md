@@ -2,6 +2,17 @@
 
 所有对 AnyPort ESP32 网关固件的重大更改都将记录在此文件中。
 
+## [2.7] - 2026-12-24
+
+### 双主站中继性能优化与多设备热点识别
+
+- **双主站中继模式 (Mode 6) 延迟与 CRC 错帧修复 (`DualMasterMode.cpp`)**：
+  - **FIFO 批量读取与动态帧尾超时**：`forwardAndCollectResponse` 由单字节读改为 `while` 一次性排空串口 FIFO，并将从站应答帧尾静默超时改为按 `485-2` 波特率动态计算（`19200` 下由 `20ms` 降至 `6ms`）；开始接收从站字节后不再在循环内调用 `httpServerLoop()`，消除长帧等待期间的阻塞，将实测总线 RTT 由 `~100ms` 降至 `~20ms`。
+  - **统一防粘包与前导毛刺剥离**：抽取 `extractValidMasterRequest()` 同时覆盖总线代理（`proxyMode = 0`）与设备代理（`proxyMode = 1`），自动剥离 RS485 收发切换毛刺并在多帧粘连时提取最新合法请求帧转发；新增 `normalizeSlaveResponse()` 过滤从站应答前导杂波，显著降低高密度轮询下的 CRC 误报。
+- **WiFi AP 热点 SSID 与 STA 主机名动态化 (`NetworkManager.cpp`)**：
+  - **热点名称跟随网关设备名称**：开机 3 分钟维护 AP、STA 超时兜底 AP 及纯 AP 配网模式均自动使用用户配置的「网关设备名称」（按 UTF-8 字节边界安全截断至 ≤32 字节）；未改名（默认 `AnyPort 网关` 或为空）时自动回退为 `anyport-<MAC后4位>`，便于现场数十台设备批量部署与维护区分。
+  - **同步上报 STA DHCP Hostname**：接入局域网 WiFi 时自动调用 `WiFi.setHostname()` 上报设备名（过滤非 ASCII 字符，默认回退 `anyport-<MAC后4位>`），方便在路由器 DHCP 列表中直接按设备名定位 IP。
+
 ## [2.6] - 2026-12-21
 
 ### 新增 Mode 7：寄存器扫描模式

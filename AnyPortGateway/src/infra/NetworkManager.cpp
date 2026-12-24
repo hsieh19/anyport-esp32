@@ -41,6 +41,60 @@ static void applyWifiRfOptimizations() {
   esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
 }
 
+// 按 UTF-8 字符边界安全截断字符串至指定字节数以内 (IEEE 802.11 SSID 最大 32 字节)
+static String truncateUtf8Bytes(const String &input, size_t maxBytes) {
+  if (input.length() <= maxBytes) return input;
+  size_t len = maxBytes;
+  while (len > 0 && (static_cast<uint8_t>(input[len]) & 0xC0) == 0x80) {
+    len--;
+  }
+  return input.substring(0, len);
+}
+
+// 获取芯片 MAC 后 4 位十六进制后缀，用于未改名设备的唯一区分 (如 anyport-A1B2)
+static String getMacSuffix4() {
+  uint64_t mac = ESP.getEfuseMac();
+  uint16_t tail = static_cast<uint16_t>((mac >> 32) & 0xFFFF);
+  char buf[5];
+  snprintf(buf, sizeof(buf), "%04X", tail);
+  return String(buf);
+}
+
+// 解析 AP 热点 SSID：优先使用用户自定义的网关设备名称；未改名/为空时回退为 anyport-<MAC后4位>
+static String resolveApSsid() {
+  String name = g_dualMasterConfig.gatewayName;
+  name.trim();
+  if (name.length() == 0 || name == "AnyPort 网关") {
+    return String(WIFI_AP_SSID) + "-" + getMacSuffix4();
+  }
+  String ssid = truncateUtf8Bytes(name, 32);
+  return ssid.length() > 0 ? ssid : (String(WIFI_AP_SSID) + "-" + getMacSuffix4());
+}
+
+// 解析 STA DHCP Hostname (仅保留 ASCII 字母/数字/连字符，便于路由器列表识别 72 台设备)
+static String resolveWifiHostname() {
+  String name = g_dualMasterConfig.gatewayName;
+  name.trim();
+  String host;
+  if (name.length() > 0 && name != "AnyPort 网关") {
+    for (size_t i = 0; i < name.length() && host.length() < 32; i++) {
+      char c = name[i];
+      if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '-') {
+        host += c;
+      } else if (c == '_' || c == ' ') {
+        host += '-';
+      }
+    }
+  }
+  while (host.startsWith("-")) host.remove(0, 1);
+  while (host.endsWith("-")) host.remove(host.length() - 1);
+  if (host.length() == 0) {
+    host = String(WIFI_AP_SSID) + "-" + getMacSuffix4();
+  }
+  return host;
+}
+
 static void enableTempMaintenanceAp(const char *reason) {
   IPAddress staIp = WiFi.localIP();
   if (staIp[0] == 192 && staIp[1] == 168 && staIp[2] == 4) {
@@ -49,16 +103,17 @@ static void enableTempMaintenanceAp(const char *reason) {
     return;
   }
 
+  String apSsid = resolveApSsid();
   if (!s_tempApActive) {
     WiFi.mode(WIFI_AP_STA);
     applyWifiRfOptimizations();
     delay(50);
-    WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASSWORD);
+    WiFi.softAP(apSsid.c_str(), WIFI_AP_PASSWORD);
     s_tempApActive = true;
   }
   s_tempApIdleSinceMs = millis();
   APP_LOG("[WiFi] Temporary maintenance AP active (%s, SSID: %s, AP IP: %s, STA IP: %s, auto-off after 180s idle)",
-          reason, WIFI_AP_SSID, WiFi.softAPIP().toString().c_str(),
+          reason, apSsid.c_str(), WiFi.softAPIP().toString().c_str(),
           staIp.toString().c_str());
 }
 
@@ -243,8 +298,11 @@ void initWifi() {
   delay(100);
 
   s_wifiWasConnected = false;
+  String apSsid = resolveApSsid();
+  String hostname = resolveWifiHostname();
   if (g_wifiStaConfig.valid) {
     WiFi.mode(WIFI_STA);
+    WiFi.setHostname(hostname.c_str());
     applyWifiRfOptimizations();
     // 全信道扫描同名 SSID 并按最强信号 (RSSI) 择优接入，避免多 AP 环境下误连远端弱信号节点
     WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
@@ -273,14 +331,15 @@ void initWifi() {
       WiFi.mode(WIFI_AP_STA);
       applyWifiRfOptimizations();
       delay(100);
-      WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASSWORD);
+      WiFi.softAP(apSsid.c_str(), WIFI_AP_PASSWORD);
       s_tempApActive = false;
       s_lastReconnectAttemptMs = millis();
     } else {
       s_wifiWasConnected = true;
       IPAddress staIp = WiFi.localIP();
-      APP_LOG("[WiFi] STA connected, IP: %s, BSSID: %s, RSSI: %d dBm",
-              staIp.toString().c_str(), WiFi.BSSIDstr().c_str(), WiFi.RSSI());
+      APP_LOG("[WiFi] STA connected, IP: %s, Hostname: %s, BSSID: %s, RSSI: %d dBm",
+              staIp.toString().c_str(), hostname.c_str(),
+              WiFi.BSSIDstr().c_str(), WiFi.RSSI());
 
       // 无论 DHCP 还是静态 IP，每次开机联网后均开启 3 分钟临时维护 AP，防止 IP 漂移、遗忘或静态 IP 配错失联
       enableTempMaintenanceAp("boot");
@@ -289,13 +348,13 @@ void initWifi() {
     WiFi.mode(WIFI_AP);
     applyWifiRfOptimizations();
     delay(100);
-    WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASSWORD);
+    WiFi.softAP(apSsid.c_str(), WIFI_AP_PASSWORD);
     s_tempApActive = false;
   }
 
   if (WiFi.status() != WL_CONNECTED) {
     APP_PRINT("WiFi AP mode started, SSID: ");
-    APP_PRINTLN(WIFI_AP_SSID);
+    APP_PRINTLN(apSsid);
     APP_PRINT("AP IP: ");
     APP_PRINTLN(WiFi.softAPIP());
   }
