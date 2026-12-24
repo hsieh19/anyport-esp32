@@ -12,6 +12,9 @@
 - **WiFi AP 热点 SSID 与 STA 主机名动态化 (`NetworkManager.cpp`)**：
   - **热点名称跟随网关设备名称**：开机 3 分钟维护 AP、STA 超时兜底 AP 及纯 AP 配网模式均自动使用用户配置的「网关设备名称」（按 UTF-8 字节边界安全截断至 ≤32 字节）；未改名（默认 `AnyPort 网关` 或为空）时自动回退为 `anyport-<MAC后4位>`，便于现场数十台设备批量部署与维护区分。
   - **同步上报 STA DHCP Hostname**：接入局域网 WiFi 时自动调用 `WiFi.setHostname()` 上报设备名（过滤非 ASCII 字符，默认回退 `anyport-<MAC后4位>`），方便在路由器 DHCP 列表中直接按设备名定位 IP。
+- **系统状态接口 `/api/sys/status` 响应耗时大幅优化 (`SystemController.cpp`)**：
+  - **缓存 Flash 占用率**：新增 `getCachedFlashUsagePercent()` 仅首次计算并缓存固件体积占比，消除每次请求调用 `ESP.getSketchSize()` 扫描 Flash 镜像导致的 `~700ms` 固定阻塞。
+  - **按 W5500 在位状态按需读取以太网属性**：仅当 `ethIsHardwareReady()` 为真时才查询 `Ethernet.*`，无 W5500 时直接返回 `false` / `0.0.0.0`，配合 AnyControl 心跳探测可将日常响应从 `~730ms` 降至 `~25ms`。
 
 ## [2.6] - 2026-12-21
 

@@ -1,6 +1,7 @@
 #include "SystemController.h"
 #include "../domain/AppTypes.h"
 #include "../infra/ConfigStore.h"
+#include "../infra/NetworkManager.h"
 #include "../infra/OtaService.h"
 #include "../modes/DualMasterMode.h"
 #include "../modes/GatewayMode.h"
@@ -31,6 +32,23 @@ static int getActiveWifiRssi(bool wifiSta) {
   return 0;
 }
 
+// 运行期固件体积不变，缓存 Flash 占用率，避免每次 /api/sys/status 扫描 Flash 镜像造成 ~700ms 阻塞
+static int getCachedFlashUsagePercent() {
+  static int s_cachedFlashPercent = -1;
+  if (s_cachedFlashPercent < 0) {
+    uint32_t usedFlash = ESP.getSketchSize();
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    uint32_t totalFlash = (running != NULL)
+                              ? running->size
+                              : (usedFlash + ESP.getFreeSketchSpace());
+    s_cachedFlashPercent =
+        totalFlash > 0
+            ? static_cast<int>(static_cast<float>(usedFlash) / totalFlash * 100.0f)
+            : 0;
+  }
+  return s_cachedFlashPercent;
+}
+
 static void handleSystemStatus() {
   DynamicJsonDocument doc(768);
   doc["version"] = FIRMWARE_VERSION;
@@ -46,12 +64,13 @@ static void handleSystemStatus() {
   doc["wifiDns"] = (wifiSta ? WiFi.dnsIP() : IPAddress(0, 0, 0, 0)).toString();
   doc["wifiIsStatic"] = g_wifiStaConfig.staticIp;
 
-  bool ethLink = (Ethernet.linkStatus() == LinkON);
+  bool ethReady = ethIsHardwareReady();
+  bool ethLink = ethReady && (Ethernet.linkStatus() == LinkON);
   doc["ethLink"] = ethLink;
-  doc["ethIp"] = Ethernet.localIP().toString();
-  doc["ethMask"] = Ethernet.subnetMask().toString();
-  doc["ethGw"] = Ethernet.gatewayIP().toString();
-  doc["ethDns"] = Ethernet.dnsServerIP().toString();
+  doc["ethIp"] = ethReady ? Ethernet.localIP().toString() : "0.0.0.0";
+  doc["ethMask"] = ethReady ? Ethernet.subnetMask().toString() : "0.0.0.0";
+  doc["ethGw"] = ethReady ? Ethernet.gatewayIP().toString() : "0.0.0.0";
+  doc["ethDns"] = ethReady ? Ethernet.dnsServerIP().toString() : "0.0.0.0";
   doc["ethIsStatic"] = g_ethConfig.valid;
 
   doc["cpu"] = ESP.getCpuFreqMHz();
@@ -59,13 +78,7 @@ static void handleSystemStatus() {
       (1.0f - static_cast<float>(ESP.getFreeHeap()) / ESP.getHeapSize()) *
       100.0f);
 
-  uint32_t usedFlash = ESP.getSketchSize();
-  const esp_partition_t *running = esp_ota_get_running_partition();
-  uint32_t totalFlash = (running != NULL)
-                            ? running->size
-                            : (usedFlash + ESP.getFreeSketchSpace());
-  doc["flash"] =
-      static_cast<int>(static_cast<float>(usedFlash) / totalFlash * 100.0f);
+  doc["flash"] = getCachedFlashUsagePercent();
   doc["rssi"] = getActiveWifiRssi(wifiSta);
   doc["uptime"] = millis() / 1000;
 
